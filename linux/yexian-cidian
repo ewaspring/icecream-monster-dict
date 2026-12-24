@@ -227,6 +227,7 @@ def TI():
 COCOA = '#4A3238'
 CSS = b"""
 window, window.background { background-color: transparent; }
+scrolledwindow, viewport, viewport.view, scrolledwindow viewport { background-color: #FFF8F2; background-image: none; border: none; }
 .card { background-color: #FFF8F2; }
 label { color: #74545C; font-family: "Noto Sans CJK SC", "Microsoft YaHei UI", sans-serif; }
 label.word { color: #4A3238; font-weight: bold; font-size: 17pt; }
@@ -294,16 +295,21 @@ def draw_pixbuf_scaled(cr, pb, x, y, scale):
     cr.restore()
 
 class Card(Gtk.EventBox):
+    # v3.1 紧凑版
     SH = 5
-    HEADER = 62
-    TOP = 50          # 顶部透明探头条，3 倍吉祥物探出顶边一半
-    BOTTOM = 64       # 底部融化小怪兽区
+    HEADER = 44
+    TOP = 34          # 顶部透明探头条，2 倍吉祥物（64×64）探出顶边一半
+    BOTTOM = 54       # 底部融化小怪兽区
+    BOTTOM_TIGHT = 30 # 短释义时底部最多向上收的像素
     def __init__(self):
         super().__init__()
         self.set_visible_window(False)
         self.connect('draw', self.on_draw)
         self.two_col = False; self.deco_y = 0
-        self.word = ''; self.word_pt = 23
+        self.word = ''; self.word_pt = 19
+        self.title_text = '冰淇淋怪兽查词机'
+        self.scroll_info = None
+        self.show_grip = True
     def on_draw(self, wdg, cr):
         a = self.get_allocation()
         T = self.TOP
@@ -313,43 +319,78 @@ class Card(Gtk.EventBox):
         draw_outer(cr, W, H, t, self.SH)
         # 内层奶油卡片
         draw_inner(cr, 8, self.HEADER, W - 16, H - self.HEADER - 8, t)
-        # 底部点线 + 趴着融化的冰淇淋小怪兽
-        melt = load_png('melt.png')
-        by = H - 8 - self.BOTTOM
-        if melt is not None:
-            mw = melt.get_width() * 2
-            mx = (W - mw) // 2
-            dy = by + self.BOTTOM // 2
-            cr.set_source_rgb(*rgb(THEME_BORDER[t]))
-            for xx in range(24, mx - 14, 6): cr.rectangle(xx, dy, 3, 2); cr.fill()
-            for xx in range(mx + mw + 14, W - 24, 6): cr.rectangle(xx, dy, 3, 2); cr.fill()
-            draw_pixbuf_scaled(cr, melt, mx, by + (self.BOTTOM - melt.get_height() * 2) // 2 + 2, 2)
         cr.restore()
-        # 3 倍像素冰淇淋怪兽，探出顶边一半
-        draw_pixbuf_scaled(cr, MASCOT, 18, T - 48, 3)
-        draw_pixbuf_scaled(cr, GEAR, W - 34, T + (self.HEADER - 13) // 2 + 2, 1)
-        if self.word:
-            lay = PangoCairo.create_layout(cr)
-            lay.set_text(self.word, -1)
-            fd = Pango.FontDescription('Noto Sans CJK SC')
-            fd.set_absolute_size(int(self.word_pt * 96 / 72 * Pango.SCALE))
-            fd.set_weight(Pango.Weight.BOLD)
-            lay.set_font_description(fd)
-            lay.set_width(int((190 if self.two_col else a.width - 60) * Pango.SCALE))
-            lay.set_wrap(Pango.WrapMode.WORD_CHAR)
-            cr.set_source_rgb(*rgb('#6B4A3F'))
-            cr.move_to(24, self.TOP + self.HEADER + 18)
-            PangoCairo.show_layout(cr, lay)
-        if self.two_col and self.deco_y:
-            y = self.deco_y + 6
-            heart = load_png('heart.png')
-            mid = 24 + 190 // 2
-            cr.set_source_rgb(*rgb(THEME_ACCENT[t]))
-            for x in range(24, 24 + 190, 6):
-                if x + 3 > mid - 12 and x < mid + 12: continue
-                cr.rectangle(x, y + 5, 3, 2); cr.fill()
-            if heart is not None: draw_pixbuf_scaled(cr, heart, mid - heart.get_width() // 2, y, 1)
+        # 2 倍像素冰淇淋怪兽，探出顶边一半
+        draw_pixbuf_scaled(cr, MASCOT, 14, T - 32, 2)
+        # 标题 + 爱心
+        lay = PangoCairo.create_layout(cr)
+        lay.set_text(self.title_text, -1)
+        fd = Pango.FontDescription('Noto Sans CJK SC')
+        fd.set_absolute_size(int(11 * 96 / 72 * Pango.SCALE)); fd.set_weight(Pango.Weight.BOLD)
+        lay.set_font_description(fd)
+        tw, th = lay.get_pixel_size()
+        tx = 14 + 64 + 10
+        cy = T + self.HEADER // 2 + 1
+        cr.set_source_rgb(*rgb(THEME_INK[t] if 'THEME_INK' in globals() else '#9A4F6B'))
+        cr.move_to(tx, cy - th / 2)
+        PangoCairo.show_layout(cr, lay)
+        heart = load_png('heart.png')
+        if heart is not None: draw_pixbuf_scaled(cr, heart, tx + tw + 8, int(cy - heart.get_height() / 2), 1)
+        draw_pixbuf_scaled(cr, GEAR, W - 30, T + (self.HEADER - 13) // 2 + 2, 1)
+        if self.show_grip:
+            # 右下角像素缩放手柄
+            gx, gy = W - 8, a.height - self.SH - 8
+            cr.set_source_rgb(*rgb(THEME_BORDER[t]))
+            for dx, dy in ((3, 3), (8, 3), (3, 8), (13, 3), (8, 8), (3, 13)):
+                cr.rectangle(gx - dx, gy - dy, 3, 3); cr.fill()
         return False
+
+class BottomStrip(Gtk.DrawingArea):
+    # 底部装饰条：盖在内容之上，超长滚动时内容不会画到融化小怪兽上
+    def __init__(self, card):
+        super().__init__()
+        self.card = card
+        self.opaque = False
+        self.connect('draw', self.on_draw)
+    def on_draw(self, wdg, cr):
+        a = wdg.get_allocation()
+        t = TI()
+        # 本控件放在卡片 x=8，宽 = 卡片宽 - 16
+        W, H = a.width, a.height
+        cr.save()
+        # 不用 SOURCE 清底：透明部分要露出底下卡片已经画好的奶油底和边框
+        draw_inner_bottom(cr, W, H, t, self.opaque)
+        melt = load_png('melt.png')
+        if melt is not None:
+            mw = melt.get_width() * 2; mh = melt.get_height() * 2
+            mx = W - 22 - mw
+            my = H - 4 - mh
+            ly = my + mh - 12
+            cr.set_source_rgb(*rgb(THEME_ACCENT[t]))
+            for xx in range(14, mx - 8, 6): cr.rectangle(xx, ly, 3, 2); cr.fill()
+            draw_pixbuf_scaled(cr, melt, mx, my, 2)
+        if self.card.show_grip:
+            gx, gy = W + 8 - 8, H + 8 - 8
+            cr.set_source_rgb(*rgb(THEME_BORDER[t]))
+            for dx, dy in ((3, 3), (8, 3), (3, 8), (13, 3), (8, 8), (3, 13)):
+                cr.rectangle(gx - dx, gy - dy, 3, 3); cr.fill()
+        cr.restore()
+        return False
+
+def draw_inner_bottom(cr, W, H, t, opaque=True):
+    # 底部装饰条：W = 卡片宽 - 16，从卡片 x=8 开始。补画内层奶油卡片的左右边线、底边线和两个底圆角。
+    # 不滚动时底色透明（卡片自己的奶油底露出来），这样短释义收紧后左侧释义不会被装饰条盖住。
+    # 只在右侧融化小怪兽后面铺奶油底，左侧保持透明露出底下的内容
+    melt = load_png('melt.png')
+    mw = (melt.get_width() if melt is not None else 48) * 2
+    mx = W - 22 - mw
+    cr.set_source_rgb(*rgb('#FFF8F2')); cr.rectangle(mx - 6, 0, W - 2 - (mx - 6), H - 2); cr.fill()
+    cr.set_source_rgb(*rgb(THEME_BORDER[t]))
+    cr.rectangle(0, 0, 2, H - 4); cr.fill()
+    cr.rectangle(W - 2, 0, 2, H - 4); cr.fill()
+    cr.rectangle(2, H - 2, W - 4, 2); cr.fill()
+    cr.rectangle(2, H - 4, 2, 2); cr.fill()
+    cr.rectangle(W - 4, H - 4, 2, 2); cr.fill()
 
 class SpeakerButton(Gtk.Button):
     def __init__(self, label, fill):
@@ -503,118 +544,354 @@ class SenseArea(Gtk.DrawingArea):
         self.layout_all(cr, True)
         return False
 
-def build_window(word, body):
-    global MASCOT, SPEAKER, GEAR
-    MASCOT = load_png('mascot32.png'); SPEAKER = load_png('speaker.png'); GEAR = load_png('gear.png')
-    css = Gtk.CssProvider(); css.load_from_data(css_for_fonts())
-    Gtk.StyleContext.add_provider_for_screen(Gdk.Screen.get_default(), css, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION)
-    win = Gtk.Window(title='冰淇淋怪兽查词机')
-    win.set_decorated(False); win.set_keep_above(bool(CFG.get('topMost', True))); win.set_position(Gtk.WindowPosition.MOUSE)
-    win.set_app_paintable(True)
-    screen = win.get_screen(); vis = screen.get_rgba_visual()
-    if vis is not None: win.set_visual(vis)
-    ico = load_png('mascot32.png')
-    if ico is not None: win.set_icon(ico)
+# ---- v3.1 紧凑版：默认宽 400，按内容自动贴合高度（上限 420，超出滚轮滚动）；
+#      词在上、英/美小喇叭紧跟词后同一行（放不下就换到下一行），释义整行在下；
+#      可直接拖边框 / 右下角像素手柄调整大小，双击手柄或标题栏恢复默认（不放进设置） ----
+DefaultCardW = 400
+MinCardW = 320
+MinWinH = 160
+MaxAutoH = 420
+PadX = 20
+GripZ = 7
 
-    card = Card()
-    win.add(card)
+class WordArea(Gtk.DrawingArea):
+    def __init__(self, text, pt):
+        super().__init__()
+        self.text = text; self.pt = pt
+        self.connect('draw', self.on_draw)
+    def _lay(self, cr, width):
+        lay = PangoCairo.create_layout(cr)
+        lay.set_text(self.text, -1)
+        fd = Pango.FontDescription('Noto Sans CJK SC')
+        fd.set_absolute_size(int(self.pt * 96 / 72 * Pango.SCALE))
+        fd.set_weight(Pango.Weight.BOLD)
+        lay.set_font_description(fd)
+        if width: lay.set_width(int(width * Pango.SCALE)); lay.set_wrap(Pango.WrapMode.WORD_CHAR)
+        return lay
+    def natural_width(self):
+        surf = cairo.ImageSurface(cairo.FORMAT_ARGB32, 4, 4)
+        return self._lay(cairo.Context(surf), None).get_pixel_size()[0]
+    def height_for(self, width):
+        surf = cairo.ImageSurface(cairo.FORMAT_ARGB32, 4, 4)
+        return self._lay(cairo.Context(surf), width).get_pixel_size()[1] + 4
+    def one_line_height(self):
+        surf = cairo.ImageSurface(cairo.FORMAT_ARGB32, 4, 4)
+        return self._lay(cairo.Context(surf), None).get_pixel_size()[1] + 4
+    def on_draw(self, wdg, cr):
+        a = wdg.get_allocation()
+        lay = self._lay(cr, a.width)
+        cr.set_source_rgb(*rgb('#6B4A3F'))
+        cr.move_to(0, 2)
+        PangoCairo.show_layout(cr, lay)
+        return False
 
-    CARD_W = 580
-    fixed = Gtk.Fixed()
-    card.add(fixed)
-    # 标题行
-    head = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
-    head.set_size_request(CARD_W - (18 + 96 + 14) - 40, Card.HEADER)
-    t = Gtk.Label(label='冰淇淋怪兽查词机'); t.get_style_context().add_class('title'); t.set_xalign(0)
-    head.pack_start(t, False, False, 0)
-    heart = load_png('heart.png')
-    if heart is not None:
-        hi = Gtk.Image.new_from_pixbuf(heart); hi.set_valign(Gtk.Align.CENTER)
-        head.pack_start(hi, False, False, 0)
-    fixed.put(head, 18 + 96 + 14, Card.TOP + 1)
+class Popup:
+    def __init__(self, word, body):
+        global MASCOT, SPEAKER, GEAR
+        MASCOT = load_png('mascot32.png'); SPEAKER = load_png('speaker.png'); GEAR = load_png('gear.png')
+        css = Gtk.CssProvider(); css.load_from_data(css_for_fonts())
+        Gtk.StyleContext.add_provider_for_screen(Gdk.Screen.get_default(), css, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION)
+        win = Gtk.Window(title='冰淇淋怪兽查词机')
+        self.win = win
+        win.set_decorated(False); win.set_keep_above(bool(CFG.get('topMost', True))); win.set_position(Gtk.WindowPosition.MOUSE)
+        win.set_app_paintable(True); win.set_resizable(True)
+        screen = win.get_screen(); vis = screen.get_rgba_visual()
+        if vis is not None: win.set_visual(vis)
+        ico = load_png('mascot32.png')
+        if ico is not None: win.set_icon(ico)
+        win.set_size_request(MinCardW + Card.SH, MinWinH)
 
-    w = (word or '').replace('\r', ' ').replace('\n', ' ')[:200]
-    wl = Gtk.DrawingArea()   # 大词头：自绘，颜色暖可可
-    card.word = w or '查词'
-    card.word_pt = {'small': 19, 'large': 26}.get(CFG.get('fontSize', 'medium'), 23)
+        self.card = card = Card()
+        win.add(card)
+        card.add_events(Gdk.EventMask.BUTTON_PRESS_MASK | Gdk.EventMask.BUTTON_RELEASE_MASK |
+                        Gdk.EventMask.POINTER_MOTION_MASK | Gdk.EventMask.SCROLL_MASK | Gdk.EventMask.SMOOTH_SCROLL_MASK)
+        self.fixed = fixed = Gtk.Fixed()
+        card.add(fixed)
 
-    speak_word = re.sub(r'\s+', ' ', (word or '').strip())
-    show_sound = bool(speak_word) and speak_word != '查词'
-    two_col = show_sound and not has_zh(speak_word) and bool((body or '').strip())
-    LeftX, LeftW, RightX = 24, 190, 236
-    col_top = Card.TOP + Card.HEADER + 18
+        # 内容视口：超出高度时在里面滚动
+        self.sw = sw = Gtk.ScrolledWindow()
+        sw.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.EXTERNAL)
+        sw.set_overlay_scrolling(False)
+        vp = Gtk.Viewport(); vp.set_shadow_type(Gtk.ShadowType.NONE)
+        vp.override_background_color(Gtk.StateFlags.NORMAL, Gdk.RGBA(0, 0, 0, 0))
+        self.inner = inner = Gtk.Fixed()
+        vp.add(inner); sw.add(vp)
+        fixed.put(sw, PadX, 0)
 
-    snd = None
-    if show_sound:
-        snd_items = []
-        if has_zh(speak_word):
-            b = SpeakerButton('', '#FFD9E3'); b.connect('clicked', lambda *_: speak(speak_word, 'zh'))
-            snd_items.append((b, None))
-        else:
-            ub = SpeakerButton('英', '#FFD9E3'); ub.connect('clicked', lambda *_: speak(speak_word, 'uk'))
-            up = Gtk.Label(label=''); up.get_style_context().add_class('phone')
-            sb = SpeakerButton('美', '#B9EBD6'); sb.connect('clicked', lambda *_: speak(speak_word, 'us'))
-            sp = Gtk.Label(label=''); sp.get_style_context().add_class('phone')
-            snd_items += [(ub, up), (sb, sp)]
-            def set_ph(_uk, _us):
-                if _uk: up.set_text('/' + _uk + '/')
-                if _us: sp.set_text('/' + _us + '/')
-                return False
-            phones(speak_word, set_ph)
+        w = (word or '').replace('\r', ' ').replace('\n', ' ')[:200]
+        self.word_pt = {'small': 16, 'large': 22}.get(CFG.get('fontSize', 'medium'), 19)
+        self.wa = WordArea(w or '查词', self.word_pt)
+        inner.put(self.wa, 0, 10)
 
-    senses = SenseArea(body or '', CARD_W - RightX - 22 if two_col else CARD_W - 2 * LeftX - 4,
-                       {'small': 10, 'large': 13.5}.get(CFG.get('fontSize', 'medium'), 11.5))
-    sh_ = senses.measure()
-
-    if two_col:
-        wl.set_size_request(LeftW, -1)
-        fixed.put(wl, LeftX, col_top)
-        wh = word_height(card.word, card.word_pt, LeftW)
-        lb = col_top + wh
-        if show_sound:
-            y = lb + 8
-            for b, p in snd_items:
-                fixed.put(b, LeftX, y)
-                if p is not None: fixed.put(p, LeftX + b.get_size_request()[0] + 8, y + 4)
-                y += 34
-            lb = y - 6
-        card.deco_y = lb + 12
-        lb += 30
-        fixed.put(senses, RightX, col_top + 4)
-        cb = max(lb, col_top + 4 + sh_)
-    else:
-        fixed.put(wl, LeftX, col_top)
-        wh = word_height(card.word, card.word_pt, CARD_W - 60)
-        sb_ = col_top + wh
-        if show_sound:
-            x = LeftX
-            for b, p in snd_items:
-                fixed.put(b, x, sb_ + 8); x += b.get_size_request()[0] + 6
+        speak_word = re.sub(r'\s+', ' ', (word or '').strip())
+        self.show_sound = bool(speak_word) and speak_word != '查词'
+        self.english = self.show_sound and not has_zh(speak_word)
+        self.snd = None; self.snd_items = []
+        self.phones = ('', '')
+        if self.show_sound:
+            self.snd = Gtk.Fixed()
+            self.snd.set_size_request(10, 28)
+            if has_zh(speak_word):
+                b = SpeakerButton('', '#FFD9E3'); b.connect('clicked', lambda *_: speak(speak_word, 'zh'))
+                self.snd_items.append((b, None))
+            else:
+                ub = SpeakerButton('英', '#FFD9E3'); ub.connect('clicked', lambda *_: speak(speak_word, 'uk'))
+                up = Gtk.Label(label=''); up.get_style_context().add_class('phone')
+                sb = SpeakerButton('美', '#B9EBD6'); sb.connect('clicked', lambda *_: speak(speak_word, 'us'))
+                sp = Gtk.Label(label=''); sp.get_style_context().add_class('phone')
+                self.snd_items += [(ub, up), (sb, sp)]
+                def set_ph(_uk, _us):
+                    self.phones = (_uk or '', _us or '')
+                    if _uk: up.set_text('/' + _uk + '/')
+                    if _us: sp.set_text('/' + _us + '/')
+                    self.layout(True)
+                    return False
+                phones(speak_word, set_ph)
+            x = 0
+            for b, p in self.snd_items:
+                self.snd.put(b, x, 0); x += b.get_size_request()[0]
                 if p is not None:
-                    fixed.put(p, x, sb_ + 12); x += 70
-            sb_ += 8 + 30
-        fixed.put(senses, LeftX, sb_ + 12)
-        cb = sb_ + 12 + sh_
-    card.two_col = two_col
-    total_h = cb + 14 + Card.BOTTOM + Card.SH
-    total_h = max(total_h, Card.TOP + Card.HEADER + 70 + Card.BOTTOM + Card.SH)
-    fixed.set_size_request(CARD_W + Card.SH, total_h)
-    win.set_default_size(CARD_W + Card.SH, total_h)
+                    x += 6; self.snd.put(p, x, 4); x += 4
+                x += 10
+            inner.put(self.snd, 0, 0)
 
-    win.connect('key-press-event', lambda _w, e: Gtk.main_quit() if e.keyval == Gdk.KEY_Escape else None)
-    if '--stay' not in sys.argv:
-        win.connect('focus-out-event', lambda *a: Gtk.main_quit())
-    win.connect('destroy', Gtk.main_quit)
-    def card_press(_w, e):
-        if e.button != 1: return None
-        gx = card.get_allocation().width - Card.SH - 34
+        self.body_pt = {'small': 10, 'large': 13.5}.get(CFG.get('fontSize', 'medium'), 11.5)
+        self.body = body
+        self.senses = SenseArea(body or '', 200, self.body_pt)
+        inner.put(self.senses, 0, 0)
+
+        self.bottom = BottomStrip(card)
+        fixed.put(self.bottom, 10, 0)
+
+        self.cardW = DefaultCardW
+        self.userSizedH = False
+        self.scrollY = 0
+        self.maxScroll = 0
+        self.in_layout = False
+        self.placed = False
+
+        card.connect('button-press-event', self.on_press)
+        card.connect('motion-notify-event', self.on_motion)
+        card.connect('scroll-event', self.on_scroll)
+        sw.connect('scroll-event', self.on_scroll)
+        win.connect('scroll-event', self.on_scroll)
+        win.connect('size-allocate', self.on_alloc)
+        win.connect('key-press-event', lambda _w, e: Gtk.main_quit() if e.keyval == Gdk.KEY_Escape else None)
+        if '--stay' not in sys.argv:
+            win.connect('focus-out-event', lambda *a: Gtk.main_quit())
+        win.connect('destroy', Gtk.main_quit)
+        self.layout(True)
+        win.show_all()
+        win.present()
+
+    # ---------- 布局 ----------
+    def content_w(self):
+        return self.cardW - 2 * PadX
+
+    def snd_width(self):
+        if not self.snd_items: return 0
+        x = 0
+        for i, (b, p) in enumerate(self.snd_items):
+            x += b.get_size_request()[0]
+            if p is not None:
+                txt = p.get_text()
+                pw = p.get_preferred_width()[1] if txt else 0
+                x += 6 + pw + 4
+            x += 10
+        return max(0, x - 10)
+
+    def measure(self):
+        cw = self.content_w()
+        wa = self.wa
+        nat = wa.natural_width()
+        one_h = wa.one_line_height()
+        wh = wa.height_for(cw)
+        word_top = 10
+        y = word_top + wh
+        self.pos = {}
+        self.pos['word'] = (0, word_top, cw, wh)
+        if self.show_sound and self.english:
+            sndW = self.snd_width()
+            same = nat + 14 + sndW <= cw and wh <= one_h + 8
+            if same:
+                self.pos['word'] = (0, word_top, nat + 6, wh)
+                sy = word_top + max(0, (wh - 28) // 2) - 1
+                self.pos['snd'] = (nat + 14, sy, sndW, 28)
+                y = max(word_top + wh, sy + 28)
+            else:
+                self.pos['snd'] = (0, y + 6, cw, 28)
+                y = y + 6 + 28
+        elif self.show_sound:
+            self.pos['snd'] = (0, y + 6, cw, 28)
+            y = y + 6 + 28
+        self.senses.W = cw
+        sh_ = self.senses.measure()
+        self.pos['senses'] = (0, y + 10, cw, sh_)
+        return y + 10 + sh_ + 8
+
+    def layout(self, autoH):
+        if self.in_layout: return
+        self.in_layout = True
+        try:
+            win = self.win
+            viewH = self.measure()
+            self.viewH = viewH
+            chrome = Card.TOP + Card.HEADER + Card.BOTTOM
+            if autoH and not self.userSizedH:
+                want = chrome + viewH + Card.SH
+                # 短释义：底部装饰区往上收（融化小怪兽在右侧，和左侧释义并排），最多收 BottomTight
+                tight = max(0, min(Card.BOTTOM_TIGHT, MaxAutoH - want + Card.BOTTOM_TIGHT))
+                want -= tight
+                self.tight = tight
+                want = max(MinWinH, min(MaxAutoH, want))
+                self.curH = want
+                win.resize(self.cardW + Card.SH, want)
+            else:
+                self.tight = 0
+                self.curH = max(MinWinH, win.get_size()[1])
+            self.curW = self.cardW + Card.SH
+            self.apply_positions()
+        finally:
+            self.in_layout = False
+
+    def apply_positions(self):
+        W, H = self.curW, self.curH
+        tight = getattr(self, 'tight', 0) if not self.userSizedH else 0
+        cardBottom = H - Card.SH
+        viewTop = Card.TOP + Card.HEADER
+        decoTop = cardBottom - 10 - Card.BOTTOM
+        # 内容一律裁在底部虚线上方（虚线约在 cardBottom - 26），左侧释义可排到虚线上方
+        viewBottom = cardBottom - 28
+        vh = max(10, viewBottom - viewTop)
+        cw = self.content_w()
+        self.fixed.move(self.sw, PadX, viewTop)
+        self.sw.set_size_request(cw, vh)
+        self.inner.set_size_request(cw, max(vh, self.viewH))
+        for key, wdg in (('word', self.wa), ('snd', self.snd), ('senses', self.senses)):
+            if wdg is None or key not in self.pos: continue
+            x, y, w, h = self.pos[key]
+            self.inner.move(wdg, x, y)
+            wdg.set_size_request(max(1, w), max(1, h))
+        if self.snd is not None: self.place_snd()
+        self.maxScroll = max(0, self.viewH - vh)
+        if self.maxScroll > 0 and tight:
+            # 需要滚动时不收底部，免得内容钻到融化小怪兽下面
+            self.tight = 0
+            H = min(MaxAutoH, H + tight)
+            self.curH = H
+            self.win.resize(self.curW, H)
+            tight = 0
+            cardBottom = H - Card.SH
+            decoTop = cardBottom - 10 - Card.BOTTOM
+            viewBottom = cardBottom - 28
+            vh = max(10, viewBottom - viewTop)
+            self.sw.set_size_request(cw, vh)
+            self.inner.set_size_request(cw, max(vh, self.viewH))
+            self.maxScroll = max(0, self.viewH - vh)
+        adj = self.sw.get_vadjustment()
+        if self.scrollY > self.maxScroll: self.scrollY = self.maxScroll
+        adj.set_value(self.scrollY)
+        self.bottom.opaque = self.maxScroll > 0
+        self.fixed.move(self.bottom, 8, decoTop)
+        self.bottom.set_size_request(self.cardW - 16, Card.BOTTOM)
+        self.card.scroll_info = (self.scrollY, self.maxScroll, vh) if self.maxScroll > 0 else None
+        self.card.queue_draw(); self.bottom.queue_draw(); self.sw.queue_draw()
+
+    def place_snd(self):
+        x = 0
+        for b, p in self.snd_items:
+            self.snd.move(b, x, 0); x += b.get_size_request()[0]
+            if p is not None:
+                x += 6; self.snd.move(p, x, 4)
+                x += (p.get_preferred_width()[1] if p.get_text() else 0) + 4
+            x += 10
+
+    def on_alloc(self, win, alloc):
+        if self.in_layout: return
+        W, H = alloc.width, alloc.height
+        if W <= 1 or H <= 1: return
+        if W == self.curW and H == self.curH: return
+        newW = max(MinCardW, W - Card.SH)
+        if H != self.curH: self.userSizedH = True
+        self.curW, self.curH = W, H
+        if newW != self.cardW:
+            self.cardW = newW
+            self.layout(False)
+        else:
+            self.viewH = self.measure()
+            self.apply_positions()
+
+    def on_scroll(self, wdg, e):
+        if self.maxScroll <= 0: return False
+        d = 0
+        if e.direction == Gdk.ScrollDirection.UP: d = -1
+        elif e.direction == Gdk.ScrollDirection.DOWN: d = 1
+        elif e.direction == Gdk.ScrollDirection.SMOOTH:
+            ok, dx, dy = e.get_scroll_deltas(); d = dy
+        self.scrollY = int(max(0, min(self.maxScroll, self.scrollY + d * 40)))
+        self.sw.get_vadjustment().set_value(self.scrollY)
+        return True
+
+    # ---------- 拖边框调整大小 ----------
+    def hit_edge(self, x, y):
+        W, H = self.win.get_size()
+        cw, cb = W - Card.SH, H - Card.SH
+        if x >= cw - 20 and y >= cb - 20 and x <= W and y <= H: return 2 | 8
+        e = 0
+        if x <= GripZ: e |= 1
+        if x >= cw - GripZ: e |= 2
+        if Card.TOP - 2 <= y <= Card.TOP + GripZ: e |= 4
+        if y >= cb - GripZ: e |= 8
+        return e
+
+    def cursor_for(self, e):
+        name = None
+        if e in (2 | 8, 1 | 4): name = 'nwse-resize'
+        elif e in (1 | 8, 2 | 4): name = 'nesw-resize'
+        elif e & 3: name = 'ew-resize'
+        elif e & 12: name = 'ns-resize'
+        gdkwin = self.win.get_window()
+        if gdkwin is None: return
+        cur = Gdk.Cursor.new_from_name(gdkwin.get_display(), name) if name else None
+        if getattr(self, '_cur', '') != (name or ''):
+            gdkwin.set_cursor(cur); self._cur = name or ''
+
+    def on_motion(self, wdg, e):
+        self.cursor_for(self.hit_edge(e.x, e.y))
+        return False
+
+    def on_press(self, wdg, e):
+        if e.button != 1: return False
+        W, H = self.win.get_size()
+        cw, cb = W - Card.SH, H - Card.SH
+        if e.type == Gdk.EventType.DOUBLE_BUTTON_PRESS:
+            on_grip = e.x >= cw - 20 and e.y >= cb - 20
+            on_title = Card.TOP <= e.y < Card.TOP + Card.HEADER
+            if on_grip or on_title:
+                self.cardW = DefaultCardW
+                self.userSizedH = False
+                self.scrollY = 0
+                self.win.resize(DefaultCardW + Card.SH, self.win.get_size()[1])
+                self.layout(True)
+            return True
+        if e.type != Gdk.EventType.BUTTON_PRESS: return False
+        edge = self.hit_edge(e.x, e.y)
+        if edge:
+            edges = {(2 | 8): Gdk.WindowEdge.SOUTH_EAST, (1 | 8): Gdk.WindowEdge.SOUTH_WEST,
+                     (2 | 4): Gdk.WindowEdge.NORTH_EAST, (1 | 4): Gdk.WindowEdge.NORTH_WEST,
+                     1: Gdk.WindowEdge.WEST, 2: Gdk.WindowEdge.EAST, 4: Gdk.WindowEdge.NORTH, 8: Gdk.WindowEdge.SOUTH}
+            if edge & 12: self.userSizedH = True
+            self.win.begin_resize_drag(edges[edge], e.button, int(e.x_root), int(e.y_root), e.time)
+            return True
+        gx = cw - 30
         gy = Card.TOP + (Card.HEADER - 13) // 2 + 2
         if gx - 6 <= e.x <= gx + 20 and gy - 6 <= e.y <= gy + 20:
-            open_settings(win); return None
-        win.begin_move_drag(e.button, int(e.x_root), int(e.y_root), e.time)
-    card.connect('button-press-event', card_press)
-    win.show_all(); win.present()
-    return win
+            open_settings(self.win); return True
+        self.win.begin_move_drag(e.button, int(e.x_root), int(e.y_root), e.time)
+        return False
+
+def build_window(word, body):
+    return Popup(word, body).win
 
 
 # ---------- 像素设置窗口 ----------

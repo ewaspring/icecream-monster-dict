@@ -488,21 +488,38 @@ internal static class Palette
 
 internal sealed class PopupForm : Form
 {
-    const int CardW = 580;       // 卡片宽（不含投影），双栏排版
-    const int HeaderH = 62;
-    const int TopOver = 50;      // 顶部透明探头条，3 倍吉祥物（96×96）探出一半
-    const int LeftX = 24;
-    const int LeftW = 190;
-    const int RightX = 236;
-    const int BottomH = 70;      // 底部虚线 + 趴着的融化冰淇淋怪兽
+    // ---- v3.1 紧凑版：默认宽 400，按内容自动贴合高度；可直接拖边框/右下角调整大小（不放设置里） ----
+    const int DefaultCardW = 400;
+    const int MinCardW = 320;
+    const int MinWinH = 160;
+    const int MaxAutoH = 420;     // 自动高度上限，超出就滚动
+    const int HeaderH = 44;
+    const int TopOver = 34;       // 顶部透明探头条，2 倍吉祥物（64×64）探出一半
+    const int MascotScale = 2;
+    const int BottomH = 54;       // 底部虚线 + 融化冰淇淋怪兽（2 倍，靠右放，不压字）
+    const int BottomTight = 26;   // 短释义时底部最多向上收的像素（内容裁在虚线上方）
+    int tight;
+    const int PadX = 20;
+    const int Grip = 7;           // 边缘拖拽判定宽度
+
+    int cardW = DefaultCardW;
+    bool userSizedH;
+    int scrollY, maxScroll;
+    readonly Panel wrap;
+    readonly Panel view;
+    readonly Panel bottomCover;
+    readonly Panel dotLine;   // 底部虚线（左侧），只占虚线那两三行，不遮释义
+    TextBox wordBox;
     Panel soundRowRef;
     SenseView senses;
-    int decoY;
-    bool twoCol;
+    Label ukPhone, usPhone;
+    readonly string speakWord;
+    readonly bool showSound;
+    readonly bool english;
+
     int TI { get { return Theme.Index(Program.Cfg.theme); } }
-    const int PadX = 18;
-    const int ContentW = CardW - 2 * PadX - 4;
-    readonly Panel wrap;
+    int CardRight { get { return Width - Px.ShadowPad; } }
+    int CardBottom { get { return Height - Px.ShadowPad; } }
 
     public PopupForm(string word, string body)
     {
@@ -521,160 +538,362 @@ internal sealed class PopupForm : Form
 
         wrap = new Panel { Dock = DockStyle.Fill, BackColor = Px.Key };
         wrap.Paint += delegate(object s, PaintEventArgs e) { PaintChrome(e.Graphics); };
+        view = new Panel { BackColor = Px.Cream };
+        view.Paint += delegate(object s, PaintEventArgs e) { PaintView(e.Graphics); };
 
         string w = word ?? "";
         if (w.Length > 200) w = w.Substring(0, 200);
         w = w.Replace("\r", " ").Replace("\n", " ");
 
-        float bigPt = Program.Cfg.fontSize == "small" ? 19f : Program.Cfg.fontSize == "large" ? 26f : 23f;
-        var wordBox = MakeSelectable(string.IsNullOrEmpty(w) ? "查词" : w,
-            new Font(Px.UiFont, bigPt, FontStyle.Bold), Px.Cocoa, ContentW);
-        Control bodyBox;
-        if ((body ?? "").IndexOf(Lookup.Mark) >= 0)
-            bodyBox = MakeRich(body, new Font(Px.UiFont, Program.Cfg.BodyPt), Px.CocoaSoft, ContentW);
-        else
-            bodyBox = MakeSelectable(body ?? "", new Font(Px.UiFont, Program.Cfg.BodyPt), Px.CocoaSoft, ContentW);
+        float bigPt = Program.Cfg.fontSize == "small" ? 16f : Program.Cfg.fontSize == "large" ? 22f : 19f;
+        wordBox = MakeSelectable(string.IsNullOrEmpty(w) ? "查词" : w,
+            new Font(Px.UiFont, bigPt, FontStyle.Bold), Color.FromArgb(0x6B, 0x4A, 0x3F), 200);
+        view.Controls.Add(wordBox);
 
-        string speakWord = Sound.CleanWord(word);
-        bool showSound = speakWord.Length > 0 && speakWord != "查词";
+        speakWord = Sound.CleanWord(word);
+        showSound = speakWord.Length > 0 && speakWord != "查词";
+        english = showSound && !Sound.IsChinese(speakWord);
+        senses = new SenseView(body, Program.Cfg.BodyPt, TI, 200, 0);
+        view.Controls.Add(senses);
+
         if (showSound)
         {
-            twoCol = !Sound.IsChinese(speakWord) && (body ?? "").Trim().Length > 0 && speakWord != "查词";
-            soundRowRef = new Panel { BackColor = Px.Cream, Height = twoCol && !Sound.IsChinese(speakWord) ? 62 : 30, Width = LeftW };
+            soundRowRef = new Panel { BackColor = Px.Cream, Height = 28, Width = 200 };
             BuildSoundRow(soundRowRef, speakWord);
+            view.Controls.Add(soundRowRef);
         }
-        int colTop = TopOver + HeaderH + 18;
-        wordBox.ForeColor = Color.FromArgb(0x6B, 0x4A, 0x3F);
-        int leftBottom;
-        if (twoCol)
-        {
-            wordBox.Width = LeftW;
-            wordBox.Height = Math.Max(wordBox.Height, FitHeight(wordBox, wordBox.Font));
-            wordBox.Location = new Point(LeftX, colTop);
-            wrap.Controls.Add(wordBox);
-            leftBottom = wordBox.Bottom;
-            if (showSound)
-            {
-                soundRowRef.Location = new Point(LeftX, leftBottom + 8);
-                wrap.Controls.Add(soundRowRef);
-                leftBottom = soundRowRef.Bottom;
-            }
-            decoY = leftBottom + 12;
-            leftBottom += 30;
-            senses = new SenseView(body, Program.Cfg.BodyPt, TI, CardW - RightX - 22, LeftW);
-            senses.Location = new Point(RightX, colTop + 4);
-            wrap.Controls.Add(senses);
-            using (var mg = wrap.CreateGraphics()) senses.Height = senses.Measure(mg) + 4;
-            bodyBox = senses;
-        }
-        else
-        {
-            wordBox.Location = new Point(LeftX, colTop);
-            wrap.Controls.Add(wordBox);
-            int sb = wordBox.Bottom;
-            if (showSound)
-            {
-                soundRowRef.Location = new Point(LeftX, sb + 8);
-                soundRowRef.Width = CardW - 2 * LeftX - 4;
-                wrap.Controls.Add(soundRowRef);
-                sb = soundRowRef.Bottom;
-            }
-            bodyBox.Location = new Point(LeftX, sb + 12);
-            bodyBox.Width = CardW - 2 * LeftX - 4;
-            wrap.Controls.Add(bodyBox);
-            leftBottom = bodyBox.Bottom;
-        }
-
-        int contentBottom = Math.Max(leftBottom, twoCol ? senses.Bottom : leftBottom);
-        int wantH = contentBottom + 14 + BottomH;
-        int minH = TopOver + HeaderH + 70 + BottomH;
-        if (wantH < minH) wantH = minH;
-        int maxH = Math.Max(240, Screen.FromPoint(Cursor.Position).WorkingArea.Height * 3 / 4);
-        if (wantH > maxH) wantH = maxH;
+        wrap.Controls.Add(view);
+        // 底部装饰条盖在内容之上：内容超长滚动时也不会画到底部融化小怪兽上
+        bottomCover = new Panel { BackColor = Px.Cream };   // 只盖右侧融化小怪兽那一块
+        dotLine = new Panel { BackColor = Px.Cream };
+        dotLine.Paint += delegate(object s, PaintEventArgs e) { PaintDots(e.Graphics); };
+        bottomCover.Paint += delegate(object s, PaintEventArgs e) { PaintBottom(e.Graphics); };
+        wrap.Controls.Add(bottomCover);
+        bottomCover.BringToFront();
+        wrap.Controls.Add(dotLine);
+        dotLine.BringToFront();
 
         Controls.Add(wrap);
-        ClientSize = new Size(CardW + Px.ShadowPad, wantH + Px.ShadowPad);
-        // Region = Px.CardRegionWithTop(ClientSize, TopOver, 10, 76);
-        wrap.MouseClick += WrapClick;
+        LayoutAll(true);
         PlaceNearMouse();
+
+        wrap.MouseDown += WrapMouseDown;
+        wrap.MouseMove += WrapMouseMove;
+        wrap.MouseUp += delegate { resizing = 0; wrap.Capture = false; };
+        wrap.MouseDoubleClick += WrapDoubleClick;
+        view.MouseDown += delegate(object s, MouseEventArgs e) { if (e.Button == MouseButtons.Left) DragWindowStart(); };
+        foreach (Control c in view.Controls)
+        {
+            c.MouseWheel += ViewWheel;
+            if (c is SenseView || c is Panel) c.MouseDown += delegate(object s, MouseEventArgs e) { if (e.Button == MouseButtons.Left) DragWindowStart(); };
+        }
+        view.MouseWheel += ViewWheel;
+        wrap.MouseWheel += ViewWheel;
+        MouseWheel += ViewWheel;
 
         KeyDown += delegate(object s, KeyEventArgs e) { if (e.KeyCode == Keys.Escape) Close(); };
         FormClosed += delegate { Sound.StopAll(); };
-        wrap.MouseDown += DragWindow;
+    }
+
+    // ---------- 布局 ----------
+    int ContentW { get { return cardW - 2 * PadX; } }
+
+    int MeasureView()
+    {
+        int cw = ContentW;
+        wordBox.Width = cw;
+        wordBox.Height = Math.Max(wordBox.Font.Height + 4, FitHeight(wordBox, wordBox.Font));   // 变窄时能回缩，按内容重新贴合
+        wordBox.Location = new Point(0, 10);
+        int y = wordBox.Bottom;
+
+        using (var mg = view.CreateGraphics()) senses.Height = senses.Measure(mg) + 4;
+
+        if (showSound && english)
+        {
+            // 词不长时：词在左，英/美小喇叭紧跟在词右边同一行
+            int oneLine = TextRenderer.MeasureText(wordBox.Text, wordBox.Font, Size.Empty, TextFormatFlags.NoPadding).Width;
+            int sndW = SoundRowWidth();
+            bool sameRow = oneLine + 14 + sndW <= cw && FitHeight(wordBox, wordBox.Font) <= wordBox.Font.Height + 16;
+            if (sameRow)
+            {
+                wordBox.Width = oneLine + 8;
+                soundRowRef.Width = sndW;
+                soundRowRef.Location = new Point(oneLine + 14, wordBox.Top + Math.Max(0, (wordBox.Height - soundRowRef.Height) / 2) - 1);
+                y = Math.Max(wordBox.Bottom, soundRowRef.Bottom);
+            }
+            else
+            {
+                soundRowRef.Width = cw;
+                soundRowRef.Location = new Point(0, y + 6);
+                y = soundRowRef.Bottom;
+            }
+        }
+        else if (showSound)
+        {
+            soundRowRef.Width = cw;
+            soundRowRef.Location = new Point(0, y + 6);
+            y = soundRowRef.Bottom;
+        }
+        senses.Width = cw;
+        senses.Location = new Point(0, y + 10);
+        return senses.Bottom + 8;
+    }
+
+    int SoundRowWidth()
+    {
+        int w = 0;
+        foreach (Control c in soundRowRef.Controls) w = Math.Max(w, c.Right);
+        return w + 2;
+    }
+
+    void LayoutAll(bool autoH)
+    {
+        int viewH = MeasureView();
+        int chrome = TopOver + HeaderH + BottomH;
+        tight = 0;
+        if (autoH && !userSizedH)
+        {
+            int want = chrome + viewH + Px.ShadowPad;
+            // 短释义：底部装饰区往上收（融化小怪兽在右侧，和左侧释义并排），最多收 BottomTight
+            tight = Math.Max(0, Math.Min(BottomTight, MaxAutoH - want + BottomTight));
+            want -= tight;
+            if (want > MaxAutoH) want = MaxAutoH;
+            if (want < MinWinH) want = MinWinH;
+            ClientSize = new Size(cardW + Px.ShadowPad, want);
+        }
+        int viewTop = TopOver + HeaderH;
+        // 内容一律裁在底部虚线上方（虚线约在 CardBottom - 24）
+        int viewBottom = CardBottom - 26;
+        int vh = Math.Max(10, viewBottom - viewTop);
+        view.Location = new Point(PadX, viewTop);
+        view.Size = new Size(ContentW, vh);
+        maxScroll = Math.Max(0, viewH - vh);
+        if (maxScroll > 0 && tight > 0)
+        {
+            // 需要滚动时不收底部
+            ClientSize = new Size(ClientSize.Width, Math.Min(MaxAutoH, ClientSize.Height + tight));
+            tight = 0;
+            viewBottom = CardBottom - 26;
+            vh = Math.Max(10, viewBottom - viewTop);
+            view.Size = new Size(ContentW, vh);
+            maxScroll = Math.Max(0, viewH - vh);
+        }
+        if (scrollY > maxScroll) scrollY = maxScroll;
+        ApplyScroll();
+        int decoTop = CardBottom - 10 - BottomH;
+        int meltW = Px.MeltIcon.Width * 2;
+        int monsterLeft = 10 + (CardRight - 20) - 20 - meltW - 6;
+        bottomCover.Location = new Point(monsterLeft, decoTop);
+        bottomCover.Size = new Size(CardRight - 10 - monsterLeft, BottomH);
+        bottomCover.BringToFront();
+        bottomCover.Invalidate();
+        int dotY = decoTop + BottomH - 2 - Px.MeltIcon.Height * 2 + Px.MeltIcon.Height * 2 - 12;
+        dotLine.Location = new Point(10, dotY - 1);
+        dotLine.Size = new Size(Math.Max(1, monsterLeft - 10), 4);
+        dotLine.BringToFront();
+        dotLine.Invalidate();
+        wrap.Invalidate();
+    }
+
+    void ApplyScroll()
+    {
+        // MeasureView 刚按内容重新摆好，此时的 Top 就是基准位置
+        foreach (Control c in view.Controls)
+        {
+            scrollBase[c] = c.Top;
+            c.Top = c.Top - scrollY;
+        }
+        view.Invalidate();
+    }
+    readonly Dictionary<Control, int> scrollBase = new Dictionary<Control, int>();
+
+    void ViewWheel(object sender, MouseEventArgs e)
+    {
+        if (maxScroll <= 0) return;
+        scrollY = Math.Max(0, Math.Min(maxScroll, scrollY - Math.Sign(e.Delta) * 40));
+        ApplyScroll();
+    }
+
+    // ---------- 绘制 ----------
+    protected override void OnPaintBackground(PaintEventArgs e) { e.Graphics.Clear(Px.Key); }
+
+    void PaintView(Graphics g)
+    {
+        g.Clear(Px.Cream);
+        if (maxScroll > 0)
+        {
+            // 右侧像素滚动条
+            int trackH = view.Height - 8;
+            int thumbH = Math.Max(16, trackH * view.Height / (view.Height + maxScroll));
+            int ty = 4 + (trackH - thumbH) * scrollY / Math.Max(1, maxScroll);
+            using (var b = new SolidBrush(Theme.Accent[TI])) g.FillRectangle(b, view.Width - 4, ty, 3, thumbH);
+        }
     }
 
     void PaintChrome(Graphics g)
     {
+        int t = TI;
         g.Clear(Px.Key);
         g.SmoothingMode = System.Drawing.Drawing2D.SmoothingMode.None;
-        int t = TI;
-        int cardBottom = Height - Px.ShadowPad;
+
+        int cw = CardRight, cb = CardBottom;
         Px.DrawCard(g, new Rectangle(0, TopOver, Width, Height - TopOver), t);
-        // 标题条（外层主题色框）
         using (var hl = new SolidBrush(Color.FromArgb(120, 255, 255, 255)))
-            g.FillRectangle(hl, 6, TopOver + 4, CardW - 12, 2);
-        // 内层奶油卡片
-        Rectangle inner = new Rectangle(8, TopOver + HeaderH, CardW - 16, cardBottom - (TopOver + HeaderH) - 8);
+            g.FillRectangle(hl, 6, TopOver + 4, cw - 12, 2);
+        Rectangle inner = new Rectangle(8, TopOver + HeaderH, cw - 16, cb - (TopOver + HeaderH) - 8);
         Px.DrawInner(g, inner, t);
 
-        // 3 倍像素冰淇淋怪兽（96×96），探出顶边一半
-        Px.Draw(g, Px.Mascot32, 18, TopOver - 48, 3);
-        using (var f = new Font(Px.UiFont, 12f, FontStyle.Bold))
+        // 2 倍像素冰淇淋怪兽，探出顶边一半
+        Px.Draw(g, Px.Mascot32, 14, TopOver - 32, MascotScale);
+        using (var f = new Font(Px.UiFont, 11f, FontStyle.Bold))
         {
             string title = "冰淇淋怪兽查词机";
             Size ts = TextRenderer.MeasureText(g, title, f, Size.Empty, TextFormatFlags.NoPadding);
-            int tx = 18 + 96 + 14;
-            int cy = TopOver + (HeaderH + 2) / 2 + 2;
+            int tx = 14 + 32 * MascotScale + 10;
+            int cy = TopOver + HeaderH / 2 + 1;
             TextRenderer.DrawText(g, title, f, new Point(tx, cy - ts.Height / 2), Theme.Ink[t], TextFormatFlags.NoPadding);
             Px.Draw(g, Px.HeartIcon, tx + ts.Width + 8, cy - Px.HeartIcon.Height / 2, 1);
         }
-        // 右上角像素小齿轮（设置）
-        Px.Draw(g, Px.GearIcon, CardW - 34, TopOver + (HeaderH - 13) / 2 + 2, 1);
+        Px.Draw(g, Px.GearIcon, cw - 30, TopOver + (HeaderH - 13) / 2 + 2, 1);
 
-        // 左栏下方：像素虚线 + 小爱心
-        if (twoCol)
+        // 右下角像素缩放手柄：三颗斜排小点
+        using (var b = new SolidBrush(Theme.Border[t]))
         {
-            int y = decoY + 6;
-            using (var b = new SolidBrush(Theme.Accent[t]))
-            {
-                for (int x = LeftX; x < LeftX + LeftW; x += 6)
-                {
-                    int mid = LeftX + LeftW / 2;
-                    if (x + 3 > mid - 12 && x < mid + 12) continue;
-                    g.FillRectangle(b, x, y + 5, 3, 2);
-                }
-            }
-            Px.Draw(g, Px.HeartIcon, LeftX + LeftW / 2 - Px.HeartIcon.Width / 2, y, 1);
+            int gx = cw - 8, gy = cb - 8;
+            g.FillRectangle(b, gx - 3, gy - 3, 3, 3);
+            g.FillRectangle(b, gx - 8, gy - 3, 3, 3);
+            g.FillRectangle(b, gx - 3, gy - 8, 3, 3);
+            g.FillRectangle(b, gx - 13, gy - 3, 3, 3);
+            g.FillRectangle(b, gx - 8, gy - 8, 3, 3);
+            g.FillRectangle(b, gx - 3, gy - 13, 3, 3);
         }
+    }
 
-        // 底部：像素虚线 + 趴着融化的冰淇淋怪兽
+    void PaintDots(Graphics g)
+    {
+        g.Clear(Px.Cream);
+        // 与融化小怪兽底部虚线对齐：整条虚线在 dotLine 里的 y = 1
+        int coverW = CardRight - 20;
+        int meltW = Px.MeltIcon.Width * 2;
+        int mxFull = coverW - 20 - meltW;
+        using (var b = new SolidBrush(Theme.Accent[TI]))
+            for (int x = 14; x < mxFull - 8; x += 6)
+                if (x - 4 >= 0 && x - 4 + 3 <= dotLine.Width) g.FillRectangle(b, x - 4, 1, 3, 2);
+    }
+
+    void PaintBottom(Graphics g)
+    {
+
+        int cw = bottomCover.Width, cb = bottomCover.Height;
+        // 底部：像素虚线 + 靠右趴着融化的冰淇淋怪兽（给右下角缩放手柄留位置）
         {
             Bitmap m = Px.MeltIcon;
             int mw = m.Width * 2, mh = m.Height * 2;
-            int mx = (CardW - mw) / 2;
-            int my = cardBottom - 8 - 6 - mh + 4;
-            int ly = my + mh - 12;
-            using (var b = new SolidBrush(Theme.Accent[t]))
-            {
-                for (int x = inner.X + 16; x < mx - 6; x += 6) g.FillRectangle(b, x, ly, 3, 2);
-                for (int x = mx + mw + 6; x < inner.Right - 16; x += 6) g.FillRectangle(b, x, ly, 3, 2);
-            }
+            int mx = 6;
+            int my = cb - 2 - mh;
             Px.Draw(g, m, mx, my, 2);
         }
+
     }
 
-    Rectangle GearRect { get { return new Rectangle(CardW - 42, TopOver + (HeaderH - 13) / 2 - 6, 30, 28); } }
+    Rectangle GearRect { get { return new Rectangle(CardRight - 38, TopOver + (HeaderH - 13) / 2 - 6, 30, 28); } }
 
-    void WrapClick(object sender, MouseEventArgs e)
+    // ---------- 拖边框调整大小 / 拖动窗口 ----------
+    int resizing;           // 位标记：1 左 2 右 4 上 8 下
+    Point resizeStart, startLoc;
+    Size startSize;
+
+    int HitEdge(Point p)
     {
-        if (e.Button == MouseButtons.Left && GearRect.Contains(e.Location)) Program.OpenSettings();
+        int e = 0;
+        int cw = CardRight, cb = CardBottom;
+        if (p.X > cw + Px.ShadowPad || p.Y > cb + Px.ShadowPad) return 0;
+        if (p.X <= Grip) e |= 1;
+        if (p.X >= cw - Grip) e |= 2;
+        if (p.Y >= TopOver - 2 && p.Y <= TopOver + Grip) e |= 4;
+        if (p.Y >= cb - Grip) e |= 8;
+        // 右下角加大判定区（手柄）
+        if (p.X >= cw - 20 && p.Y >= cb - 20 && p.X <= cw + Px.ShadowPad && p.Y <= cb + Px.ShadowPad) e = 2 | 8;
+        return e;
     }
 
-    protected override void OnPaintBackground(PaintEventArgs e)
+    static Cursor CursorFor(int e)
     {
-        e.Graphics.Clear(Px.Key);
+        if (e == (2 | 8) || e == (1 | 4)) return Cursors.SizeNWSE;
+        if (e == (1 | 8) || e == (2 | 4)) return Cursors.SizeNESW;
+        if ((e & 3) != 0) return Cursors.SizeWE;
+        if ((e & 12) != 0) return Cursors.SizeNS;
+        return Cursors.Default;
     }
 
+    void WrapMouseMove(object sender, MouseEventArgs e)
+    {
+        if (resizing != 0)
+        {
+            Point now = Cursor.Position;
+            int dx = now.X - resizeStart.X, dy = now.Y - resizeStart.Y;
+            int nx = startLoc.X, ny = startLoc.Y, nw = startSize.Width, nh = startSize.Height;
+            if ((resizing & 2) != 0) nw = startSize.Width + dx;
+            if ((resizing & 1) != 0) { nw = startSize.Width - dx; nx = startLoc.X + dx; }
+            if ((resizing & 8) != 0) nh = startSize.Height + dy;
+            if ((resizing & 4) != 0) { nh = startSize.Height - dy; ny = startLoc.Y + dy; }
+            int minW = MinCardW + Px.ShadowPad;
+            if (nw < minW) { if ((resizing & 1) != 0) nx -= minW - nw; nw = minW; }
+            if (nh < MinWinH) { if ((resizing & 4) != 0) ny -= MinWinH - nh; nh = MinWinH; }
+            var wa = Screen.FromControl(this).WorkingArea;
+            if (nw > wa.Width) nw = wa.Width;
+            if (nh > wa.Height) nh = wa.Height;
+            bool hChanged = nh != Height;
+            if (hChanged || (resizing & 12) != 0) userSizedH = true;
+            cardW = nw - Px.ShadowPad;
+            Bounds = new Rectangle(nx, ny, nw, nh);
+            LayoutAll(false);
+            return;
+        }
+        wrap.Cursor = CursorFor(HitEdge(e.Location));
+    }
+
+    void WrapMouseDown(object sender, MouseEventArgs e)
+    {
+        if (e.Button != MouseButtons.Left) return;
+        int edge = HitEdge(e.Location);
+        if (edge != 0)
+        {
+            resizing = edge;
+            resizeStart = Cursor.Position;
+            startLoc = Location;
+            startSize = Size;
+            wrap.Capture = true;
+            return;
+        }
+        if (GearRect.Contains(e.Location)) { Program.OpenSettings(); return; }
+        DragWindowStart();
+    }
+
+    void WrapDoubleClick(object sender, MouseEventArgs e)
+    {
+        if (e.Button != MouseButtons.Left) return;
+        // 双击边角手柄或标题栏：恢复默认宽度 + 自动高度
+        bool onGrip = e.X >= CardRight - 20 && e.Y >= CardBottom - 20;
+        bool onTitle = e.Y >= TopOver && e.Y < TopOver + HeaderH;
+        if (!onGrip && !onTitle) return;
+        cardW = DefaultCardW;
+        userSizedH = false;
+        scrollY = 0;
+        LayoutAll(true);
+        PlaceNearMouse();
+    }
+
+    void DragWindowStart()
+    {
+        ReleaseCapture();
+        SendMessage(Handle, 0xA1, (IntPtr)2, IntPtr.Zero);
+    }
+
+    [DllImport("user32.dll")] static extern bool ReleaseCapture();
+    [DllImport("user32.dll")] static extern IntPtr SendMessage(IntPtr hWnd, int msg, IntPtr wParam, IntPtr lParam);
+
+    // ---------- 发音行 ----------
     void BuildSoundRow(Panel row, string speakWord)
     {
         var phoneFont = new Font("Segoe UI", 9.5f);
@@ -686,8 +905,8 @@ internal sealed class PopupForm : Form
             row.Controls.Add(b);
             return;
         }
-        var ukPhone = new Label { AutoSize = true, Font = phoneFont, ForeColor = Px.CocoaSoft, BackColor = Px.Cream, Text = "" };
-        var usPhone = new Label { AutoSize = true, Font = phoneFont, ForeColor = Px.CocoaSoft, BackColor = Px.Cream, Text = "" };
+        ukPhone = new Label { AutoSize = true, Font = phoneFont, ForeColor = Px.CocoaSoft, BackColor = Px.Cream, Text = "" };
+        usPhone = new Label { AutoSize = true, Font = phoneFont, ForeColor = Px.CocoaSoft, BackColor = Px.Cream, Text = "" };
         var ukBtn = new SpeakerButton("英");
         var usBtn = new SpeakerButton("美");
         ukBtn.Click += delegate { Sound.PlayAsync(speakWord, "uk"); };
@@ -699,14 +918,6 @@ internal sealed class PopupForm : Form
 
         Action layout = delegate
         {
-            if (twoCol)
-            {
-                ukBtn.Location = new Point(0, 0);
-                ukPhone.Location = new Point(ukBtn.Width + 8, (ukBtn.Height - ukPhone.Height) / 2);
-                usBtn.Location = new Point(0, ukBtn.Height + 6);
-                usPhone.Location = new Point(usBtn.Width + 8, ukBtn.Height + 6 + (usBtn.Height - usPhone.Height) / 2);
-                return;
-            }
             int cx = 0;
             ukBtn.Location = new Point(cx, 0);
             cx += ukBtn.Width + 6;
@@ -729,6 +940,7 @@ internal sealed class PopupForm : Form
                     if (!string.IsNullOrEmpty(uk)) ukPhone.Text = "/" + uk + "/";
                     if (!string.IsNullOrEmpty(us)) usPhone.Text = "/" + us + "/";
                     layout();
+                    LayoutAll(true);
                 });
             }
             catch { }
@@ -856,16 +1068,6 @@ internal sealed class PopupForm : Form
         if (y < wa.Top) y = wa.Top + 8;
         Location = new Point(x, y);
     }
-
-    void DragWindow(object sender, MouseEventArgs e)
-    {
-        if (e.Button != MouseButtons.Left) return;
-        ReleaseCapture();
-        SendMessage(Handle, 0xA1, (IntPtr)2, IntPtr.Zero);
-    }
-
-    [DllImport("user32.dll")] static extern bool ReleaseCapture();
-    [DllImport("user32.dll")] static extern IntPtr SendMessage(IntPtr hWnd, int msg, IntPtr wParam, IntPtr lParam);
 }
 
 internal static class Selection
