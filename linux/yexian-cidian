@@ -1,0 +1,948 @@
+#!/usr/bin/env python3
+# 冰淇淋怪兽查词机 · Linux 版（奶油像素风，与「咔嚓拍立得」同一套配色）
+# 选中英文或中文，按 Ctrl+Alt+Y：英文弹中文意思，中文弹英文说法。Esc 或点别处关闭。来源：有道词典网页接口。
+import json, subprocess, sys, os, re, urllib.request, urllib.parse, hashlib, threading
+import gi
+gi.require_version('Gtk', '3.0')
+gi.require_version('PangoCairo', '1.0')
+from gi.repository import Gtk, GLib, Gdk, GdkPixbuf
+
+HERE = os.path.dirname(os.path.realpath(__file__))
+def selected():
+    if len(sys.argv) > 1 and not sys.argv[1].startswith('--'): return ' '.join(sys.argv[1:])
+    for cmd in (['wl-paste','--primary','-n'], ['xclip','-o','-selection','primary']):
+        try:
+            s = subprocess.run(cmd, capture_output=True, text=True, timeout=2).stdout.strip()
+            if s: return s
+        except Exception: pass
+    return ''
+
+UA={'User-Agent':'Mozilla/5.0'}
+def _get(url, data=None):
+    return json.loads(urllib.request.urlopen(urllib.request.Request(url, data, UA), timeout=6).read())
+
+def has_zh(s): return re.search(r'[\u3400-\u9fff\uf900-\ufaff]', s) is not None
+
+def is_cut(s):
+    s = (s or '').rstrip()
+    return s.endswith('...') or s.endswith('…')
+
+def full_ec(s):
+    # jsonapi GET 的 ec.word[].trs[].tr[].l.i[] 里是完整释义
+    try:
+        g = _get('https://dict.youdao.com/jsonapi?q=' + urllib.parse.quote(s))
+        words = ((g.get('ec') or {}).get('word')) or []
+        lines = []
+        for w in words:
+            for t in w.get('trs') or []:
+                for x in t.get('tr') or []:
+                    i = ((x.get('l') or {}).get('i')) or []
+                    line = ''.join(v if isinstance(v, str) else (v.get('#text','') if isinstance(v, dict) else '') for v in i).strip()
+                    if line and line not in lines: lines.append(line)
+        return '\n'.join(lines) if lines else None
+    except Exception:
+        return None
+
+def lookup_zh(s):
+    s = s.strip()
+    d = urllib.parse.urlencode({'q':s,'le':'en','t':'1','client':'web','keyfrom':'webdict'}).encode()
+    fanyi_seen = None
+    for _ in range(3):
+        a = _get('https://dict.youdao.com/jsonapi_s?doctype=json&jsonversion=4', d)
+        out = ce_lines(a)
+        if out: return out
+        f = a.get('fanyi') or {}
+        if f.get('tran') and fanyi_seen is None: fanyi_seen = f['tran']
+    try:
+        out = ce_lines(_get('https://dict.youdao.com/jsonapi?q=' + urllib.parse.quote(s)))
+        if out: return out
+    except Exception: pass
+    if fanyi_seen: return fanyi_seen
+    a = _get('https://dict.youdao.com/suggest?' + urllib.parse.urlencode({'q':s,'num':5,'doctype':'json','le':'en'}))
+    ents = (a.get('data') or {}).get('entries') or []
+    hit = [e for e in ents if e.get('entry','') == s]
+    if hit: return hit[0]['explain'].replace('; ', '\n')
+    if ents: return '\n'.join(f"{e['entry']}：{e['explain']}" for e in ents[:3])
+    return '没查到'
+
+def ce_lines(a):
+    word = ((a.get('ce') or {}).get('word'))
+    if not word: return None
+    words = word if isinstance(word, list) else [word]
+    out = []
+    for w in words:
+        for x in (w.get('trs') or []):
+            if len(out) >= 6: break
+            en, zhm = None, None
+            if '#text' in x:
+                en = x.get('#text'); zhm = x.get('#tran')
+                if isinstance(en, list): en = ''.join(map(str, en))
+            else:
+                ens = []
+                for t in x.get('tr') or []:
+                    l = t.get('l') or {}
+                    i = l.get('i') or []
+                    e1 = ''.join(v if isinstance(v, str) else (v.get('#text','') if isinstance(v, dict) else '') for v in i).strip()
+                    if e1: ens.append(e1)
+                    if zhm is None: zhm = l.get('#tran')
+                en = '; '.join(ens)
+            en = (en or '').strip()
+            if not en: continue
+            zhm = (zhm or '').strip('；; ')
+            if zhm:
+                parts = [t.strip() for t in re.split('[；;]', zhm) if t.strip()][:2]
+                out.append(f"{en}　{'；'.join(parts)}")
+            else: out.append(en)
+    return '\n'.join(out) if out else None
+
+def lookup(s):
+    if has_zh(s): return lookup_zh(s)
+    s = s.strip()
+    short = len(s.split()) <= 6 and len(s) < 60
+    ents = []
+    if short:
+        a = _get('https://dict.youdao.com/suggest?' + urllib.parse.urlencode({'q':s,'num':5,'doctype':'json'}))
+        ents = (a.get('data') or {}).get('entries') or []
+        hit = [e for e in ents if e.get('entry','').lower() == s.lower()]
+        if hit:
+            ex = hit[0]['explain'].replace('; ', '\n')
+            # suggest 的释义会被截成「...」，被截断时改用 jsonapi 的完整释义
+            if is_cut(ex):
+                full = full_ec(s)
+                if full: return full
+            return ex
+        if ' ' not in s and ents: return '\n'.join(f"{e['entry']}：{e['explain']}" for e in ents[:3])
+    d = urllib.parse.urlencode({'q':s,'le':'en','t':'1','client':'web','keyfrom':'webdict'}).encode()
+    for _ in range(3):
+        a = _get('https://dict.youdao.com/jsonapi_s?doctype=json&jsonversion=4', d)
+        f = a.get('fanyi') or {}
+        if f.get('tran') and f.get('input','').strip() == s: return f['tran']
+        ec = a.get('ec') or {}
+        if a.get('input','').strip().lower() == s.lower():
+            trs = [x.get('tran') for x in (ec.get('word') or {}).get('trs') or [] if x.get('tran')]
+            if trs: return '\n'.join(trs)
+            if ec.get('web_trans'): return '；'.join(ec['web_trans'])
+    full = full_ec(s)
+    if full: return full
+    if ents: return '\n'.join(f"{e['entry']}：{e['explain']}" for e in ents[:3])
+    return '没查到'
+
+# ---------- 发音 ----------
+CACHE = os.path.join(GLib.get_user_cache_dir(), 'icecream-monster-dict')
+_player = {'proc': None}
+def _play_file(path):
+    for cmd in (['mpv','--no-video','--really-quiet'], ['ffplay','-nodisp','-autoexit','-loglevel','quiet']):
+        try:
+            _player['proc'] = subprocess.Popen(cmd + [path], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            return
+        except Exception: pass
+
+def speak(word, accent):
+    word = re.sub(r'\s+', ' ', (word or '').strip())[:120]
+    if not word: return
+    p = _player.get('proc')
+    if p and p.poll() is None:
+        try: p.terminate()
+        except Exception: pass
+    def work():
+        try:
+            os.makedirs(CACHE, exist_ok=True)
+            fn = os.path.join(CACHE, hashlib.sha1(word.encode()).hexdigest()[:20] + '-' + accent + '.mp3')
+            if not os.path.exists(fn) or os.path.getsize(fn) < 200:
+                q = {'audio': word}
+                if accent == 'uk': q['type'] = '1'
+                elif accent == 'us': q['type'] = '2'
+                else: q['le'] = 'zh'
+                data = urllib.request.urlopen(urllib.request.Request('https://dict.youdao.com/dictvoice?' + urllib.parse.urlencode(q), headers=UA), timeout=6).read()
+                if data[:3] == b'ID3' or data[:2] in (b'\xff\xfb', b'\xff\xf3', b'\xff\xf2') or data[:4] == b'RIFF':
+                    open(fn, 'wb').write(data)
+                else:
+                    return
+            _play_file(fn)
+        except Exception: pass
+    threading.Thread(target=work, daemon=True).start()
+
+def phones(word, cb):
+    def work():
+        uk = us = ''
+        try:
+            g = _get('https://dict.youdao.com/jsonapi?q=' + urllib.parse.quote(word))
+            ws = ((g.get('simple') or {}).get('word')) or []
+            if ws:
+                uk = ws[0].get('ukphone') or ''
+                us = ws[0].get('usphone') or ''
+        except Exception: pass
+        GLib.idle_add(cb, uk, us)
+    threading.Thread(target=work, daemon=True).start()
+
+
+# ---------- 设置（~/.config/icecream-monster-dict/settings.json） ----------
+CONF_DIR = os.path.expanduser('~/.config/icecream-monster-dict')
+CONF = os.path.join(CONF_DIR, 'settings.json')
+AUTOSTART = os.path.expanduser('~/.config/autostart/icecream-monster-dict.desktop')
+DEFAULTS = {'theme': 'sakura', 'hotkey': 'Ctrl+Alt+Y', 'autostart': False, 'accent': 'uk', 'autoSpeak': False,
+            'source': 'youdao', 'volume': 80, 'autoPopup': False, 'topMost': True, 'fontSize': 'medium'}
+THEME_KEYS = ['sakura', 'mint', 'butter', 'sky', 'taro']
+THEME_NAMES = ['樱花粉', '薄荷绿', '奶油黄', '晴空蓝', '香芋紫']
+THEME_HEADER = ['#FFE0EC', '#D6F5E8', '#FFF2C6', '#D9EEFF', '#ECE0FF']
+THEME_ACCENT = ['#FFC1D6', '#A9E6CC', '#FFE28A', '#AED8FA', '#D3BEF7']
+THEME_SOFT = ['#FFF0F6', '#ECFBF4', '#FFF9E6', '#EEF7FF', '#F6F0FF']
+
+def load_settings():
+    s = dict(DEFAULTS)
+    try:
+        with open(CONF, encoding='utf-8') as f:
+            d = json.load(f)
+        for k in DEFAULTS:
+            if k in d: s[k] = d[k]
+    except Exception:
+        pass
+    if '--theme' in sys.argv:
+        t = sys.argv[sys.argv.index('--theme') + 1]
+        if t in THEME_KEYS: s['theme'] = t
+    return s
+
+def save_settings(s):
+    os.makedirs(CONF_DIR, exist_ok=True)
+    with open(CONF, 'w', encoding='utf-8') as f:
+        json.dump({k: s[k] for k in DEFAULTS}, f, ensure_ascii=False, indent=2)
+
+def apply_autostart(on):
+    try:
+        if on:
+            os.makedirs(os.path.dirname(AUTOSTART), exist_ok=True)
+            exe = os.path.realpath(__file__)
+            with open(AUTOSTART, 'w', encoding='utf-8') as f:
+                f.write('[Desktop Entry]\nType=Application\nName=冰淇淋怪兽查词机\nExec=%s --idle\nX-GNOME-Autostart-enabled=true\n' % exe)
+        elif os.path.exists(AUTOSTART):
+            os.remove(AUTOSTART)
+    except Exception:
+        pass
+
+CFG = load_settings()
+def TI():
+    return THEME_KEYS.index(CFG['theme']) if CFG['theme'] in THEME_KEYS else 0
+
+# ---------- 奶油像素风界面 ----------
+COCOA = '#4A3238'
+CSS = b"""
+window, window.background { background-color: transparent; }
+.card { background-color: #FFF8F2; }
+label { color: #74545C; font-family: "Noto Sans CJK SC", "Microsoft YaHei UI", sans-serif; }
+label.word { color: #4A3238; font-weight: bold; font-size: 17pt; }
+label.body { color: #74545C; font-size: 11.5pt; }
+label.title { color: #4A3238; font-weight: bold; font-size: 11.5pt; }
+label.phone { color: #74545C; font-size: 10pt; }
+button.spk { background: none; background-color: transparent; border: none; box-shadow: none; padding: 0; margin: 0 0 2px 0; min-height: 0; min-width: 0; }
+button.spk label { color: #4A3238; font-weight: bold; font-size: 10pt; }
+"""
+
+def css_for_fonts():
+    fs = CFG.get('fontSize', 'medium')
+    wpt, bpt = {'small': (14, 10), 'large': (21, 13.5)}.get(fs, (17, 11.5))
+    return CSS.replace(b'font-size: 17pt', ('font-size: %gpt' % wpt).encode()).replace(b'font-size: 11.5pt; }\nlabel.title', ('font-size: %gpt; }\nlabel.title' % bpt).encode())
+
+def rgb(h):
+    h = h.lstrip('#'); return tuple(int(h[i:i+2], 16) / 255 for i in (0, 2, 4))
+
+def stepped_rect(cr, x, y, w, h, cut):
+    cr.new_path()
+    pts = [(x+cut, y), (x+w-cut, y), (x+w-cut, y+cut), (x+w, y+cut), (x+w, y+h-cut), (x+w-cut, y+h-cut),
+           (x+w-cut, y+h), (x+cut, y+h), (x+cut, y+h-cut), (x, y+h-cut), (x, y+cut), (x+cut, y+cut)]
+    cr.move_to(*pts[0])
+    for p in pts[1:]: cr.line_to(*p)
+    cr.close_path()
+
+# ---- v3 双层像素窗（主题色柔和边框） ----
+THEME_HEADER = ['#FFE8F0', '#E4F7EE', '#FFF6D8', '#E5F3FF', '#F1E8FF']
+THEME_BORDER = ['#C97A95', '#5E947A', '#C49345', '#5F8EC2', '#8E70B8']
+THEME_SHADOW = ['#F3C9D8', '#C3E6D4', '#F1DFA8', '#C6DFF5', '#DCCBF2']
+def corner_steps(cr, x, y, w, h):
+    cr.rectangle(x + 2, y + 2, 2, 2); cr.rectangle(x + w - 4, y + 2, 2, 2)
+    cr.rectangle(x + 2, y + h - 4, 2, 2); cr.rectangle(x + w - 4, y + h - 4, 2, 2)
+def draw_outer(cr, W, H, t, SH=5):
+    cr.set_source_rgb(*rgb(THEME_SHADOW[t])); stepped_rect(cr, SH, SH, W, H, 4); cr.fill()
+    cr.set_source_rgb(*rgb(THEME_BORDER[t])); stepped_rect(cr, 0, 0, W, H, 4); cr.fill(); corner_steps(cr, 0, 0, W, H); cr.fill()
+    stepped_rect(cr, 2, 2, W-4, H-4, 2); cr.set_source_rgb(*rgb(THEME_HEADER[t])); cr.fill()
+    cr.set_source_rgba(1, 1, 1, 0.55); cr.rectangle(4, 2, W-8, 2); cr.fill(); cr.rectangle(2, 4, 2, H-8); cr.fill()
+def draw_inner(cr, x, y, w, h, t):
+    cr.set_source_rgb(*rgb(THEME_BORDER[t])); stepped_rect(cr, x, y, w, h, 4); cr.fill(); corner_steps(cr, x, y, w, h); cr.fill()
+    cr.set_source_rgb(*rgb('#FFF8F2')); stepped_rect(cr, x+2, y+2, w-4, h-4, 2); cr.fill()
+MELT = None
+
+def load_png(name):
+    for d in (HERE, os.path.join(HERE, 'assets'), '/usr/local/share/icecream-monster-dict', os.path.expanduser('~/.local/share/icecream-monster-dict')):
+        p = os.path.join(d, name)
+        if os.path.exists(p):
+            return GdkPixbuf.Pixbuf.new_from_file(p)
+    return None
+
+MASCOT = None
+SPEAKER = None
+GEAR = None
+
+def draw_pixbuf_scaled(cr, pb, x, y, scale):
+    if pb is None: return
+    cr.save()
+    cr.translate(x, y); cr.scale(scale, scale)
+    cr.set_operator(cairo.OPERATOR_OVER)   # 设置窗口清底用了 SOURCE，paint() 会把整窗擦透明
+    Gdk.cairo_set_source_pixbuf(cr, pb, 0, 0)
+    cr.get_source().set_filter(3)  # CAIRO_FILTER_NEAREST
+    # 只画图片本身的范围；cr.paint() 会铺满整个裁剪区，在 SOURCE 模式下会把已画好的卡片框擦掉
+    cr.rectangle(0, 0, pb.get_width(), pb.get_height())
+    cr.fill()
+    cr.restore()
+
+class Card(Gtk.EventBox):
+    SH = 5
+    HEADER = 62
+    TOP = 50          # 顶部透明探头条，3 倍吉祥物探出顶边一半
+    BOTTOM = 64       # 底部融化小怪兽区
+    def __init__(self):
+        super().__init__()
+        self.set_visible_window(False)
+        self.connect('draw', self.on_draw)
+        self.two_col = False; self.deco_y = 0
+        self.word = ''; self.word_pt = 23
+    def on_draw(self, wdg, cr):
+        a = self.get_allocation()
+        T = self.TOP
+        t = TI()
+        W, H = a.width - self.SH, a.height - self.SH - T
+        cr.save(); cr.translate(0, T)
+        draw_outer(cr, W, H, t, self.SH)
+        # 内层奶油卡片
+        draw_inner(cr, 8, self.HEADER, W - 16, H - self.HEADER - 8, t)
+        # 底部点线 + 趴着融化的冰淇淋小怪兽
+        melt = load_png('melt.png')
+        by = H - 8 - self.BOTTOM
+        if melt is not None:
+            mw = melt.get_width() * 2
+            mx = (W - mw) // 2
+            dy = by + self.BOTTOM // 2
+            cr.set_source_rgb(*rgb(THEME_BORDER[t]))
+            for xx in range(24, mx - 14, 6): cr.rectangle(xx, dy, 3, 2); cr.fill()
+            for xx in range(mx + mw + 14, W - 24, 6): cr.rectangle(xx, dy, 3, 2); cr.fill()
+            draw_pixbuf_scaled(cr, melt, mx, by + (self.BOTTOM - melt.get_height() * 2) // 2 + 2, 2)
+        cr.restore()
+        # 3 倍像素冰淇淋怪兽，探出顶边一半
+        draw_pixbuf_scaled(cr, MASCOT, 18, T - 48, 3)
+        draw_pixbuf_scaled(cr, GEAR, W - 34, T + (self.HEADER - 13) // 2 + 2, 1)
+        if self.word:
+            lay = PangoCairo.create_layout(cr)
+            lay.set_text(self.word, -1)
+            fd = Pango.FontDescription('Noto Sans CJK SC')
+            fd.set_absolute_size(int(self.word_pt * 96 / 72 * Pango.SCALE))
+            fd.set_weight(Pango.Weight.BOLD)
+            lay.set_font_description(fd)
+            lay.set_width(int((190 if self.two_col else a.width - 60) * Pango.SCALE))
+            lay.set_wrap(Pango.WrapMode.WORD_CHAR)
+            cr.set_source_rgb(*rgb('#6B4A3F'))
+            cr.move_to(24, self.TOP + self.HEADER + 18)
+            PangoCairo.show_layout(cr, lay)
+        if self.two_col and self.deco_y:
+            y = self.deco_y + 6
+            heart = load_png('heart.png')
+            mid = 24 + 190 // 2
+            cr.set_source_rgb(*rgb(THEME_ACCENT[t]))
+            for x in range(24, 24 + 190, 6):
+                if x + 3 > mid - 12 and x < mid + 12: continue
+                cr.rectangle(x, y + 5, 3, 2); cr.fill()
+            if heart is not None: draw_pixbuf_scaled(cr, heart, mid - heart.get_width() // 2, y, 1)
+        return False
+
+class SpeakerButton(Gtk.Button):
+    def __init__(self, label, fill):
+        super().__init__()
+        self.label = label; self.fill = fill
+        self.get_style_context().add_class('spk')
+        self.set_relief(Gtk.ReliefStyle.NONE)
+        lw = 0
+        if label:
+            lay = self.create_pango_layout(label)
+            lw = lay.get_pixel_size()[0] + 4
+        # 2026-12-23 千夏：小喇叭和「英/美」字太近，间距 4 → 10
+        self.set_size_request(32 if not label else 8 + 11 + 10 + lw + 8 + 2, 28)
+        self.connect('draw', self.on_draw)
+    def on_draw(self, wdg, cr):
+        a = wdg.get_allocation()
+        hover = wdg.get_state_flags() & Gtk.StateFlags.PRELIGHT
+        pressed = wdg.get_state_flags() & Gtk.StateFlags.ACTIVE
+        b = (0, 0, a.width, a.height)
+        cr.set_source_rgb(*rgb(COCOA)); cr.rectangle(3, 3, b[2]-2, b[3]-2); cr.fill()
+        dx = 2 if pressed else 0
+        x, y, w, h = dx, dx, b[2]-2, b[3]-2
+        cr.set_source_rgb(*rgb(COCOA))
+        cr.rectangle(x+2, y, w-4, h); cr.fill(); cr.rectangle(x, y+2, w, h-4); cr.fill()
+        cr.set_source_rgb(*rgb('#FFECF1' if hover else self.fill))
+        cr.rectangle(x+2, y+2, w-4, h-4); cr.fill()
+        cr.set_source_rgb(1, 1, 1); cr.rectangle(x+2, y+2, w-4, 1); cr.fill()
+        if not self.label:
+            draw_pixbuf_scaled(cr, SPEAKER, (w - 11)//2 + dx, (h-8)//2 + dx, 1)
+        else:
+            draw_pixbuf_scaled(cr, SPEAKER, 8+dx, (h-8)//2 + dx, 1)
+        if self.label:
+            lay = wdg.create_pango_layout(self.label)
+            cr.set_source_rgb(*rgb(COCOA))
+            th = lay.get_pixel_size()[1]
+            cr.move_to(8+dx+11+10, (h - th)//2 + dx)
+            from gi.repository import PangoCairo
+            PangoCairo.show_layout(cr, lay)
+        return True
+
+import cairo
+from gi.repository import Pango, PangoCairo
+# ---- v3 右栏释义：词性马卡龙像素徽章 + 彩色像素点 + 释义 ----
+SENSE_DOTS = ['#FF8FB1', '#7ED3B2', '#F6C95C', '#8CC4F0', '#BEA4EE']
+SENSE_MAIN = '#6B4A3F'
+POS_RX = re.compile(r'^(n|v|vt|vi|adj|adv|prep|conj|pron|art|num|int|interj|aux|abbr|pl|phr)\.\s*', re.I)
+
+def parse_senses(body):
+    groups = []
+    cur = None
+    for raw in (body or '').replace('\r', '').split('\n'):
+        line = raw.replace('\u0002', '').strip()
+        if not line: continue
+        m = POS_RX.match(line)
+        if m:
+            cur = {'pos': m.group(1).lower() + '.', 'head': None, 'items': []}
+            groups.append(cur)
+            rest = line[m.end():].strip()
+            if rest: cur['items'].append(rest)
+            continue
+        sp = line.find('\u3000')
+        if 0 < sp < 40 and not has_zh(line[:sp]):
+            cur = {'pos': None, 'head': line[:sp].strip(), 'items': []}
+            groups.append(cur)
+            rest = line[sp:].strip()
+            if rest: cur['items'].append(rest)
+            continue
+        if cur is None:
+            cur = {'pos': None, 'head': None, 'items': []}
+            groups.append(cur)
+        cur['items'].append(line)
+    return groups
+
+def word_height(text, pt, width):
+    surf = cairo.ImageSurface(cairo.FORMAT_ARGB32, 4, 4)
+    lay = PangoCairo.create_layout(cairo.Context(surf))
+    lay.set_text(text, -1)
+    fd = Pango.FontDescription('Noto Sans CJK SC')
+    fd.set_absolute_size(int(pt * 96 / 72 * Pango.SCALE))
+    fd.set_weight(Pango.Weight.BOLD)
+    lay.set_font_description(fd)
+    lay.set_width(int(width * Pango.SCALE)); lay.set_wrap(Pango.WrapMode.WORD_CHAR)
+    return lay.get_pixel_size()[1]
+
+class SenseArea(Gtk.DrawingArea):
+    PILL_W, PILL_H, GAP = 46, 22, 10
+    def __init__(self, body, width, pt=11.5):
+        super().__init__()
+        self.groups = parse_senses(body)
+        self.W = width
+        self.pt = pt
+        self.set_size_request(width, 10)
+        self.connect('draw', self.on_draw)
+    def _lay(self, cr, text, size, bold=False, wrap_w=None):
+        lay = PangoCairo.create_layout(cr)
+        lay.set_text(text, -1)
+        fd = Pango.FontDescription('Noto Sans CJK SC')
+        fd.set_absolute_size(int(size * 96 / 72 * Pango.SCALE))
+        if bold: fd.set_weight(Pango.Weight.BOLD)
+        lay.set_font_description(fd)
+        if wrap_w:
+            lay.set_width(int(wrap_w * Pango.SCALE))
+            lay.set_wrap(Pango.WrapMode.WORD_CHAR)
+        return lay
+    def item_x(self, g):
+        return self.PILL_W + self.GAP + 14 if g['pos'] else 14
+    def layout_all(self, cr, paint):
+        y = 0
+        textW = self.W - 4
+        dot = 0
+        t = TI()
+        line_h = int(self.pt * 96 / 72) + 7
+        for gi, g in enumerate(self.groups):
+            if gi > 0: y += 10
+            if g['head']:
+                lay = self._lay(cr, g['head'], self.pt + 1.5, True)
+                if paint:
+                    cr.set_source_rgb(*rgb('#4A3238')); cr.move_to(0, y); PangoCairo.show_layout(cr, lay)
+                y += lay.get_pixel_size()[1] + 6
+            ix = self.item_x(g)
+            gy = y
+            if g['pos'] and paint:
+                fill = THEME_HEADER[t] if gi % 2 == 0 else THEME_ACCENT[t]
+                r = (0, gy + 1, self.PILL_W, self.PILL_H)
+                cr.set_source_rgb(*rgb('#4A3238'))
+                cr.rectangle(r[0] + 2, r[1], r[2] - 4, r[3]); cr.fill()
+                cr.rectangle(r[0], r[1] + 2, r[2], r[3] - 4); cr.fill()
+                cr.set_source_rgb(*rgb(fill)); cr.rectangle(r[0] + 2, r[1] + 2, r[2] - 4, r[3] - 4); cr.fill()
+                px_text(cr, g['pos'], r[0], r[1], r[2], r[3], 9, True, '#4A3238', True)
+            for it in g['items']:
+                lay = self._lay(cr, it, self.pt, False, textW - ix)
+                h = max(line_h, lay.get_pixel_size()[1] + 7)
+                if paint:
+                    c = SENSE_DOTS[dot % len(SENSE_DOTS)]
+                    dx, dy = ix - 12, y + (line_h - 6) // 2
+                    cr.set_source_rgb(*rgb('#4A3238'))
+                    cr.rectangle(dx + 1, dy, 4, 6); cr.fill(); cr.rectangle(dx, dy + 1, 6, 4); cr.fill()
+                    cr.set_source_rgb(*rgb(c)); cr.rectangle(dx + 1, dy + 1, 4, 4); cr.fill()
+                    cr.set_source_rgba(1, 1, 1, 0.8); cr.rectangle(dx + 2, dy + 2, 1, 1); cr.fill()
+                    cr.set_source_rgb(*rgb(SENSE_MAIN)); cr.move_to(ix, y + 1); PangoCairo.show_layout(cr, lay)
+                dot += 1
+                y += h
+            if g['pos'] and y - gy < self.PILL_H + 2: y = gy + self.PILL_H + 2
+        return y
+    def measure(self):
+        surf = cairo.ImageSurface(cairo.FORMAT_ARGB32, 4, 4)
+        h = self.layout_all(cairo.Context(surf), False)
+        self.set_size_request(self.W, h + 4)
+        return h + 4
+    def on_draw(self, wdg, cr):
+        self.layout_all(cr, True)
+        return False
+
+def build_window(word, body):
+    global MASCOT, SPEAKER, GEAR
+    MASCOT = load_png('mascot32.png'); SPEAKER = load_png('speaker.png'); GEAR = load_png('gear.png')
+    css = Gtk.CssProvider(); css.load_from_data(css_for_fonts())
+    Gtk.StyleContext.add_provider_for_screen(Gdk.Screen.get_default(), css, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION)
+    win = Gtk.Window(title='冰淇淋怪兽查词机')
+    win.set_decorated(False); win.set_keep_above(bool(CFG.get('topMost', True))); win.set_position(Gtk.WindowPosition.MOUSE)
+    win.set_app_paintable(True)
+    screen = win.get_screen(); vis = screen.get_rgba_visual()
+    if vis is not None: win.set_visual(vis)
+    ico = load_png('mascot32.png')
+    if ico is not None: win.set_icon(ico)
+
+    card = Card()
+    win.add(card)
+
+    CARD_W = 580
+    fixed = Gtk.Fixed()
+    card.add(fixed)
+    # 标题行
+    head = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+    head.set_size_request(CARD_W - (18 + 96 + 14) - 40, Card.HEADER)
+    t = Gtk.Label(label='冰淇淋怪兽查词机'); t.get_style_context().add_class('title'); t.set_xalign(0)
+    head.pack_start(t, False, False, 0)
+    heart = load_png('heart.png')
+    if heart is not None:
+        hi = Gtk.Image.new_from_pixbuf(heart); hi.set_valign(Gtk.Align.CENTER)
+        head.pack_start(hi, False, False, 0)
+    fixed.put(head, 18 + 96 + 14, Card.TOP + 1)
+
+    w = (word or '').replace('\r', ' ').replace('\n', ' ')[:200]
+    wl = Gtk.DrawingArea()   # 大词头：自绘，颜色暖可可
+    card.word = w or '查词'
+    card.word_pt = {'small': 19, 'large': 26}.get(CFG.get('fontSize', 'medium'), 23)
+
+    speak_word = re.sub(r'\s+', ' ', (word or '').strip())
+    show_sound = bool(speak_word) and speak_word != '查词'
+    two_col = show_sound and not has_zh(speak_word) and bool((body or '').strip())
+    LeftX, LeftW, RightX = 24, 190, 236
+    col_top = Card.TOP + Card.HEADER + 18
+
+    snd = None
+    if show_sound:
+        snd_items = []
+        if has_zh(speak_word):
+            b = SpeakerButton('', '#FFD9E3'); b.connect('clicked', lambda *_: speak(speak_word, 'zh'))
+            snd_items.append((b, None))
+        else:
+            ub = SpeakerButton('英', '#FFD9E3'); ub.connect('clicked', lambda *_: speak(speak_word, 'uk'))
+            up = Gtk.Label(label=''); up.get_style_context().add_class('phone')
+            sb = SpeakerButton('美', '#B9EBD6'); sb.connect('clicked', lambda *_: speak(speak_word, 'us'))
+            sp = Gtk.Label(label=''); sp.get_style_context().add_class('phone')
+            snd_items += [(ub, up), (sb, sp)]
+            def set_ph(_uk, _us):
+                if _uk: up.set_text('/' + _uk + '/')
+                if _us: sp.set_text('/' + _us + '/')
+                return False
+            phones(speak_word, set_ph)
+
+    senses = SenseArea(body or '', CARD_W - RightX - 22 if two_col else CARD_W - 2 * LeftX - 4,
+                       {'small': 10, 'large': 13.5}.get(CFG.get('fontSize', 'medium'), 11.5))
+    sh_ = senses.measure()
+
+    if two_col:
+        wl.set_size_request(LeftW, -1)
+        fixed.put(wl, LeftX, col_top)
+        wh = word_height(card.word, card.word_pt, LeftW)
+        lb = col_top + wh
+        if show_sound:
+            y = lb + 8
+            for b, p in snd_items:
+                fixed.put(b, LeftX, y)
+                if p is not None: fixed.put(p, LeftX + b.get_size_request()[0] + 8, y + 4)
+                y += 34
+            lb = y - 6
+        card.deco_y = lb + 12
+        lb += 30
+        fixed.put(senses, RightX, col_top + 4)
+        cb = max(lb, col_top + 4 + sh_)
+    else:
+        fixed.put(wl, LeftX, col_top)
+        wh = word_height(card.word, card.word_pt, CARD_W - 60)
+        sb_ = col_top + wh
+        if show_sound:
+            x = LeftX
+            for b, p in snd_items:
+                fixed.put(b, x, sb_ + 8); x += b.get_size_request()[0] + 6
+                if p is not None:
+                    fixed.put(p, x, sb_ + 12); x += 70
+            sb_ += 8 + 30
+        fixed.put(senses, LeftX, sb_ + 12)
+        cb = sb_ + 12 + sh_
+    card.two_col = two_col
+    total_h = cb + 14 + Card.BOTTOM + Card.SH
+    total_h = max(total_h, Card.TOP + Card.HEADER + 70 + Card.BOTTOM + Card.SH)
+    fixed.set_size_request(CARD_W + Card.SH, total_h)
+    win.set_default_size(CARD_W + Card.SH, total_h)
+
+    win.connect('key-press-event', lambda _w, e: Gtk.main_quit() if e.keyval == Gdk.KEY_Escape else None)
+    if '--stay' not in sys.argv:
+        win.connect('focus-out-event', lambda *a: Gtk.main_quit())
+    win.connect('destroy', Gtk.main_quit)
+    def card_press(_w, e):
+        if e.button != 1: return None
+        gx = card.get_allocation().width - Card.SH - 34
+        gy = Card.TOP + (Card.HEADER - 13) // 2 + 2
+        if gx - 6 <= e.x <= gx + 20 and gy - 6 <= e.y <= gy + 20:
+            open_settings(win); return None
+        win.begin_move_drag(e.button, int(e.x_root), int(e.y_root), e.time)
+    card.connect('button-press-event', card_press)
+    win.show_all(); win.present()
+    return win
+
+
+# ---------- 像素设置窗口 ----------
+gi.require_version('PangoCairo', '1.0')
+from gi.repository import Pango, PangoCairo
+
+def px_text(cr, text, x, y, w, h, size=10.5, bold=True, color=COCOA, center=True):
+    lay = PangoCairo.create_layout(cr)
+    lay.set_text(text, -1)
+    fd = Pango.FontDescription('Noto Sans CJK SC')
+    fd.set_absolute_size(int(size * 96 / 72 * Pango.SCALE))
+    if bold: fd.set_weight(Pango.Weight.BOLD)
+    lay.set_font_description(fd)
+    tw, th = lay.get_pixel_size()
+    tx = x + (w - tw) / 2 if center else x
+    cr.set_source_rgb(*rgb(color))
+    cr.move_to(round(tx), round(y + (h - th) / 2))
+    PangoCairo.show_layout(cr, lay)
+    return tw
+
+def px_box(cr, x, y, w, h, fill, border=COCOA):
+    cr.set_source_rgb(*rgb(border))
+    cr.rectangle(x + 2, y, w - 4, h - 2); cr.fill()
+    cr.rectangle(x, y + 2, w, h - 6); cr.fill()
+    cr.set_source_rgb(*rgb(fill))
+    cr.rectangle(x + 2, y + 2, w - 4, h - 6); cr.fill()
+
+class SettingsCard(Gtk.EventBox):
+    SH = 5
+    TOP = 50
+    HEADER = 62
+    CARD_W = 440
+    CARD_H = 470
+    def __init__(self, owner):
+        super().__init__()
+        self.owner = owner
+        self.set_visible_window(False)
+        self.set_size_request(self.CARD_W + self.SH, self.TOP + self.CARD_H + self.SH)
+        self.add_events(Gdk.EventMask.BUTTON_PRESS_MASK | Gdk.EventMask.BUTTON_RELEASE_MASK | Gdk.EventMask.POINTER_MOTION_MASK)
+        self.connect('draw', self.on_draw)
+        self.connect('button-press-event', self.on_press)
+        self.connect('button-release-event', self.on_release)
+        self.connect('motion-notify-event', self.on_motion)
+        self.drag_vol = False
+        self.items = []
+
+    def layout(self):
+        T = self.TOP
+        lx, vx = 32, 126   # 左右内边距 ≥22px
+        it = []
+        y = T + self.HEADER + 32   # 内卡顶部内边距 ≥20px
+        for i in range(5):
+            it.append(('swatch', i, vx + i * 44, y, 44, 34))
+        y += 70
+        it.append(('hotkey', 0, vx, y, 150, 32))
+        it.append(('reset', 0, vx + 160, y + 1, 92, 30))
+        y += 48
+        it.append(('check', 'autostart', vx, y - 1, 22, 22))
+        y += 40
+        it.append(('choice', ('accent', 0, '英音'), vx, y, 73, 30))
+        it.append(('choice', ('accent', 1, '美音'), vx + 73, y, 73, 30))
+        it.append(('check', 'autoSpeak', vx + 166, y + 4, 22, 22))
+        y += 44
+        it.append(('choice', ('source', 0, '有道在线'), vx, y, 93, 30))
+        it.append(('choice', ('source', 1, '系统语音'), vx + 93, y, 93, 30))
+        y += 44
+        it.append(('slider', 0, vx - 6, y, 200, 28))
+        y += 44
+        it.append(('check', 'autoPopup', vx, y - 1, 22, 22))
+        it.append(('check', 'topMost', vx + 160, y - 1, 22, 22))
+        y += 40
+        for i, nm in enumerate(['小', '中', '大']):
+            it.append(('choice', ('fontSize', i, nm), vx + i * 62, y, 62, 30))
+        y += 52
+        it.append(('save', 0, self.CARD_W - 34 - 80 - 10 - 80, y, 80, 32))
+        it.append(('cancel', 0, self.CARD_W - 34 - 80, y, 80, 32))
+        self.items = it
+        # 按「保存 / 取消」底部算高度：按钮下留 ≥22px 内边距 + 内卡边框 + 外框
+        self.CARD_H = (y + 32 + 24 + 8 + 2) - self.TOP   # y 是绝对坐标，需减去顶部探头条
+        self.set_size_request(self.CARD_W + self.SH, self.TOP + self.CARD_H + self.SH)
+        self.rows_y = None
+
+    def labels(self):
+        T = self.TOP
+        y = T + self.HEADER + 32
+        out = [('主题色', 32, y + 4)]
+        y += 70; out.append(('查词快捷键', 32, y + 5))
+        y += 48; out.append(('开机自启', 32, y))
+        y += 40; out.append(('默认发音', 32, y + 3))
+        y += 44; out.append(('声音来源', 32, y + 3))
+        y += 44; out.append(('音量', 32, y + 2))
+        y += 44; out += [('划词自动弹出', 32, y), ('总是置顶', 206, y)]
+        y += 40; out.append(('字体大小', 32, y + 3))
+        return out
+
+    def on_draw(self, wdg, cr):
+        self.layout()
+        w = self.owner.work
+        t = self.owner.tidx
+        T = self.TOP
+        a = self.get_allocation()
+        W, H = self.CARD_W, self.CARD_H
+        H = self.CARD_H
+        cr.save(); cr.translate(0, T)
+        draw_outer(cr, W, H, t, self.SH)
+        draw_inner(cr, 8, self.HEADER, W - 16, H - self.HEADER - 8, t)
+        heart = load_png('heart.png')
+        cy = (self.HEADER + 2) / 2 + 2
+        tw = px_text(cr, '设置', 18 + 96 + 14, cy - 12, 0, 24, 12, True, COCOA, False)
+        if heart is not None:
+            draw_pixbuf_scaled(cr, heart, int(18 + 96 + 14 + tw + 8), int(cy - heart.get_height() / 2), 1)
+        cr.restore()
+        global MASCOT
+        if MASCOT is None: MASCOT = load_png('mascot32.png')
+        # 3 倍探头冰淇淋怪兽，与查词卡同尺寸同位置
+        draw_pixbuf_scaled(cr, MASCOT, 18, T - 48, 3)
+        for text, x, y in self.labels():
+            px_text(cr, text, x, y, 0, 20, 10.5, True, COCOA, False)
+        for kind, val, x, y, iw, ih in self.items:
+            if kind == 'swatch':
+                i = val
+                sx = x + 2
+                cr.set_source_rgb(*rgb(THEME_BORDER[t]))
+                cr.rectangle(sx + 2, y, 28, 32); cr.fill(); cr.rectangle(sx, y + 2, 32, 28); cr.fill()
+                cr.set_source_rgb(*rgb(THEME_HEADER[i])); cr.rectangle(sx + 2, y + 2, 28, 28); cr.fill()
+                cr.set_source_rgb(*rgb(THEME_ACCENT[i])); cr.rectangle(sx + 2, y + 24, 28, 6); cr.fill()
+                cr.set_source_rgb(1, 1, 1); cr.rectangle(sx + 4, y + 4, 8, 2); cr.fill()
+                if i == t:
+                    cr.set_source_rgb(*rgb(THEME_BORDER[t]))
+                    cr.rectangle(sx - 2, y, 2, 32); cr.fill(); cr.rectangle(sx + 32, y, 2, 32); cr.fill()
+                    cr.rectangle(sx, y, 32, 2); cr.fill(); cr.rectangle(sx, y + 30, 32, 2); cr.fill()
+                px_text(cr, THEME_NAMES[i], x - 4, y + 38, 44, 18, 8.5, False, COCOA if i == t else '#74545C')
+            elif kind == 'hotkey':
+                cr.set_source_rgb(*rgb(THEME_BORDER[t]))
+                cr.rectangle(x + 2, y, iw - 4, ih - 2); cr.fill(); cr.rectangle(x, y + 2, iw, ih - 6); cr.fill()
+                cr.set_source_rgb(1, 1, 1); cr.rectangle(x + 2, y + 2, iw - 4, ih - 6); cr.fill()
+                px_text(cr, self.owner.hotkey_text(), x, y, iw, ih - 2, 10.5, True)
+            elif kind in ('reset', 'save', 'cancel'):
+                px_box(cr, x, y, iw, ih, THEME_HEADER[t] if kind == 'save' else '#FFFFFF', THEME_BORDER[t])
+                px_text(cr, {'reset': '恢复默认', 'save': '保存', 'cancel': '取消'}[kind], x, y, iw, ih - 2, 10.5, True)
+            elif kind == 'check':
+                on = bool(w[val])
+                cr.set_source_rgb(*rgb(THEME_BORDER[t]))
+                cr.rectangle(x + 2, y, 16, 20); cr.fill(); cr.rectangle(x, y + 2, 20, 16); cr.fill()
+                cr.set_source_rgb(*rgb(THEME_SOFT[t] if on else '#FFFFFF')); cr.rectangle(x + 2, y + 2, 16, 16); cr.fill()
+                if on:
+                    cr.set_source_rgb(*rgb(COCOA))
+                    for cx, cy in ((5, 10), (7, 12), (9, 10), (11, 8), (13, 6)):
+                        cr.rectangle(x + cx, y + cy, 2, 2)
+                    cr.fill()
+                if val == 'autoSpeak':
+                    px_text(cr, '查词自动朗读', x + 28, y, 0, 22, 10, False, COCOA, False)
+            elif kind == 'choice':
+                key, idx, nm = val
+                cur = w[key]
+                sel = {'accent': ['uk', 'us'], 'source': ['youdao', 'system'], 'fontSize': ['small', 'medium', 'large']}[key][idx] == cur
+                px_box(cr, x, y, iw, ih, THEME_HEADER[t] if sel else '#FFFFFF', THEME_BORDER[t])
+                if sel:
+                    cr.set_source_rgb(*rgb(THEME_ACCENT[t])); cr.rectangle(x + 2, y + ih - 6, iw - 4, 2); cr.fill()
+                px_text(cr, nm, x, y, iw, ih - 2, 9.5, True)
+            elif kind == 'slider':
+                x0, x1, ty = x + 6, x + iw - 8, y + 11
+                kx = x0 + round((x1 - x0) * int(w['volume']) / 100)
+                cr.set_source_rgb(*rgb(THEME_BORDER[t])); cr.rectangle(x0, ty, x1 - x0, 8); cr.fill()
+                cr.set_source_rgb(1, 1, 1); cr.rectangle(x0 + 2, ty + 2, x1 - x0 - 4, 4); cr.fill()
+                cr.set_source_rgb(*rgb(THEME_ACCENT[t])); cr.rectangle(x0 + 2, ty + 2, max(0, kx - x0 - 2), 4); cr.fill()
+                cr.set_source_rgb(*rgb(THEME_BORDER[t])); cr.rectangle(kx - 5, y + 3, 12, 22); cr.fill(); cr.rectangle(kx - 7, y + 5, 16, 18); cr.fill()
+                cr.set_source_rgb(*rgb(THEME_HEADER[t])); cr.rectangle(kx - 5, y + 5, 12, 18); cr.fill()
+                cr.set_source_rgb(1, 1, 1); cr.rectangle(kx - 3, y + 7, 3, 2); cr.fill()
+        return False
+
+    def hit(self, ex, ey):
+        for item in self.items:
+            kind, val, x, y, iw, ih = item
+            if kind == 'check' and val == 'autoSpeak': iw = 130
+            if x <= ex <= x + iw and y <= ey <= y + ih:
+                return item
+        return None
+
+    def set_vol(self, ex, item):
+        x, iw = item[2], item[4]
+        v = round((ex - (x + 6)) * 100 / (iw - 14))
+        self.owner.work['volume'] = max(0, min(100, v))
+        self.queue_draw()
+
+    def on_press(self, wdg, e):
+        if e.button != 1: return None
+        item = self.hit(e.x, e.y)
+        if item is None:
+            if e.y < self.TOP + 50:
+                self.owner.win.begin_move_drag(e.button, int(e.x_root), int(e.y_root), e.time)
+            return None
+        kind, val = item[0], item[1]
+        w = self.owner.work
+        if kind == 'swatch':
+            self.owner.tidx = val; w['theme'] = THEME_KEYS[val]
+        elif kind == 'check':
+            w[val] = not bool(w[val])
+        elif kind == 'choice':
+            key, idx, nm = val
+            w[key] = {'accent': ['uk', 'us'], 'source': ['youdao', 'system'], 'fontSize': ['small', 'medium', 'large']}[key][idx]
+        elif kind == 'reset':
+            w['hotkey'] = DEFAULTS['hotkey']
+        elif kind == 'slider':
+            self.drag_vol = True; self.set_vol(e.x, item)
+        elif kind == 'hotkey':
+            self.owner.capturing = True
+        elif kind == 'save':
+            self.owner.save(); return None
+        elif kind == 'cancel':
+            self.owner.close(); return None
+        self.queue_draw()
+        return None
+
+    def on_motion(self, wdg, e):
+        if self.drag_vol:
+            for item in self.items:
+                if item[0] == 'slider': self.set_vol(e.x, item)
+        return None
+
+    def on_release(self, wdg, e):
+        self.drag_vol = False
+        return None
+
+class SettingsWindow:
+    def __init__(self, parent=None, on_close=None):
+        global MASCOT
+        if MASCOT is None: MASCOT = load_png('mascot32.png')
+        self.parent = parent
+        self.on_close = on_close
+        self.work = dict(CFG)
+        self.tidx = TI()
+        self.capturing = False
+        self.pending = ''
+        win = Gtk.Window(title='设置')
+        self.win = win
+        win.set_decorated(False); win.set_keep_above(True); win.set_position(Gtk.WindowPosition.CENTER)
+        win.set_app_paintable(True); win.set_resizable(False)
+        vis = win.get_screen().get_rgba_visual()
+        if vis is not None: win.set_visual(vis)
+        ico = load_png('mascot32.png')
+        if ico is not None: win.set_icon(ico)
+        win.connect('draw', lambda _w, cr: (cr.set_source_rgba(0, 0, 0, 0), cr.set_operator(__import__('cairo').OPERATOR_SOURCE), cr.paint(), False)[-1])
+        self.card = SettingsCard(self)
+        win.add(self.card)
+        win.connect('key-press-event', self.on_key)
+        win.connect('destroy', lambda *a: self.on_close() if self.on_close else None)
+        win.show_all()
+
+    def hotkey_text(self):
+        return self.work.get('hotkey', DEFAULTS['hotkey'])
+
+    def on_key(self, _w, e):
+        if e.keyval == Gdk.KEY_Escape:
+            self.close(); return True
+        if not self.capturing: return False
+        name = Gdk.keyval_name(e.keyval) or ''
+        if name in ('Control_L', 'Control_R', 'Alt_L', 'Alt_R', 'Shift_L', 'Shift_R', 'Super_L', 'Super_R'): return True
+        mods = e.state & (Gdk.ModifierType.CONTROL_MASK | Gdk.ModifierType.MOD1_MASK | Gdk.ModifierType.SHIFT_MASK)
+        if not mods: return True
+        parts = []
+        if e.state & Gdk.ModifierType.CONTROL_MASK: parts.append('Ctrl')
+        if e.state & Gdk.ModifierType.MOD1_MASK: parts.append('Alt')
+        if e.state & Gdk.ModifierType.SHIFT_MASK: parts.append('Shift')
+        parts.append(name.upper() if len(name) == 1 else name)
+        self.work['hotkey'] = '+'.join(parts)
+        self.capturing = False
+        self.card.queue_draw()
+        return True
+
+    def save(self):
+        CFG.clear(); CFG.update(self.work)
+        try:
+            save_settings(CFG); apply_autostart(bool(CFG['autostart']))
+        except Exception:
+            pass
+        self.close()
+        if self.parent is not None:
+            self.parent.queue_draw()
+
+    def close(self):
+        self.win.destroy()
+
+def open_settings(parent=None):
+    if parent is not None and '--shot' not in sys.argv:
+        parent.hide()
+    def done():
+        if parent is not None and '--shot' not in sys.argv:
+            Gtk.main_quit()
+    return SettingsWindow(parent, done)
+
+def main():
+    args = [a for a in sys.argv[1:] if not a.startswith('--')]
+    shot = None
+    if '--shot' in sys.argv:
+        shot = sys.argv[sys.argv.index('--shot') + 1]
+        args = [a for a in args if a != shot]
+    s = ' '.join(args) if args else selected()
+    if '--cli' in sys.argv:
+        print(lookup(s[:2000]) if s else ''); return
+    if not s:
+        body = '先选中一个词，再按 Ctrl+Alt+Y'
+    else:
+        try: body = lookup(s[:2000])
+        except Exception as e: body = f'查词失败：{e}'
+    if '--idle' in sys.argv:
+        return   # 开机自启：安静待着，不弹窗（查词仍由系统快捷键唤起）
+    if '--settings' in sys.argv:
+        open_settings(None)
+        if shot:
+            def snap_set():
+                from gi.repository import Gdk
+                wins = [w for w in Gtk.Window.list_toplevels() if w.get_window() is not None]
+                gw = wins[0].get_window()
+                pb = Gdk.pixbuf_get_from_window(gw, 0, 0, gw.get_width(), gw.get_height())
+                pb.savev(shot, 'png', [], [])
+                Gtk.main_quit(); return False
+            GLib.timeout_add(1500, snap_set)
+        Gtk.main(); return
+    win = build_window(s, body)
+    if shot:
+        def snap():
+            gdkwin = win.get_window()
+            pb = Gdk.pixbuf_get_from_window(gdkwin, 0, 0, gdkwin.get_width(), gdkwin.get_height())
+            pb.savev(shot, 'png', [], [])
+            Gtk.main_quit(); return False
+        GLib.timeout_add(2500, snap)
+    Gtk.main()
+
+if __name__ == '__main__':
+    main()
