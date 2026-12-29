@@ -581,12 +581,11 @@ internal sealed class PopupForm : Form
         wrap.MouseMove += WrapMouseMove;
         wrap.MouseUp += delegate { resizing = 0; wrap.Capture = false; };
         wrap.MouseDoubleClick += WrapDoubleClick;
-        view.MouseDown += delegate(object s, MouseEventArgs e) { if (e.Button == MouseButtons.Left) DragWindowStart(); };
         foreach (Control c in view.Controls)
         {
             c.MouseWheel += ViewWheel;
-            if (c is SenseView || c is Panel) c.MouseDown += delegate(object s, MouseEventArgs e) { if (e.Button == MouseButtons.Left) DragWindowStart(); };
         }
+        InitTextSelection();
         view.MouseWheel += ViewWheel;
         wrap.MouseWheel += ViewWheel;
         MouseWheel += ViewWheel;
@@ -867,7 +866,7 @@ internal sealed class PopupForm : Form
             return;
         }
         if (GearRect.Contains(e.Location)) { Program.OpenSettings(); return; }
-        DragWindowStart();
+        if (e.Y < TopOver + HeaderH && e.X >= 0 && e.X <= CardRight) DragWindowStart();
     }
 
     void WrapDoubleClick(object sender, MouseEventArgs e)
@@ -892,6 +891,115 @@ internal sealed class PopupForm : Form
 
     [DllImport("user32.dll")] static extern bool ReleaseCapture();
     [DllImport("user32.dll")] static extern IntPtr SendMessage(IntPtr hWnd, int msg, IntPtr wParam, IntPtr lParam);
+
+    // ---------- 选取和复制查词结果 ----------
+    ContextMenuStrip copyMenu;
+
+    void InitTextSelection()
+    {
+        wordBox.HideSelection = false;
+        senses.SelectionStarting += delegate { wordBox.Select(wordBox.SelectionStart, 0); };
+        wordBox.MouseDown += delegate
+        {
+            senses.ClearSelection();
+        };
+        wordBox.Enter += delegate { senses.ClearSelection(); };
+
+        copyMenu = new ContextMenuStrip();
+        copyMenu.ShowImageMargin = false;
+        copyMenu.BackColor = Px.Cream;
+        copyMenu.ForeColor = SenseView.TextMain;
+        copyMenu.Font = new Font(Px.UiFont, 10.5f);
+        copyMenu.Renderer = new CopyMenuRenderer(this);
+        var copy = new ToolStripMenuItem("复制");
+        copy.Click += delegate { CopySelection(); };
+        copyMenu.Items.Add(copy);
+        wordBox.ContextMenuStrip = copyMenu;
+        senses.ContextMenuStrip = copyMenu;
+
+        wordBox.MouseDown += delegate(object sender, MouseEventArgs e)
+        {
+            if (e.Button == MouseButtons.Right && wordBox.SelectionLength == 0) wordBox.SelectAll();
+        };
+        copyMenu.Opening += delegate(object sender, System.ComponentModel.CancelEventArgs e)
+        {
+            if (copyMenu.SourceControl == wordBox && wordBox.SelectionLength == 0) wordBox.SelectAll();
+            if (CurrentSelection().Length == 0) e.Cancel = true;
+        };
+        FormClosed += delegate { if (copyMenu != null) copyMenu.Dispose(); };
+    }
+
+    string CurrentSelection()
+    {
+        string translated = senses.SelectedText;
+        string originalWord = wordBox.SelectedText;
+        if (originalWord.Length > 0 && translated.Length > 0) return originalWord + "\r\n" + translated;
+        return translated.Length > 0 ? translated : originalWord;
+    }
+
+    void CopySelection()
+    {
+        string text = CurrentSelection();
+        if (string.IsNullOrEmpty(text)) return;
+        try { Clipboard.SetDataObject(text, true, 5, 40); }
+        catch (ExternalException) { }
+    }
+
+    protected override bool ProcessCmdKey(ref Message msg, Keys keyData)
+    {
+        if (HandleSelectionKey(keyData)) return true;
+        return base.ProcessCmdKey(ref msg, keyData);
+    }
+
+    bool HandleSelectionKey(Keys keyData)
+    {
+        if (keyData == (Keys.Control | Keys.A))
+        {
+            if (senses.Focused)
+            {
+                wordBox.Select(0, 0);
+                senses.SelectAllText();
+            }
+            else if (wordBox.Focused)
+            {
+                senses.ClearSelection();
+                wordBox.SelectAll();
+            }
+            else
+            {
+                senses.Focus();
+                wordBox.SelectAll();
+                senses.SelectAllText();
+            }
+            return true;
+        }
+        if (keyData == (Keys.Control | Keys.C) || keyData == (Keys.Control | Keys.Insert))
+        {
+            CopySelection();
+            return true;
+        }
+        return false;
+    }
+
+    sealed class CopyMenuColors : ProfessionalColorTable
+    {
+        readonly PopupForm owner;
+        public CopyMenuColors(PopupForm owner) { this.owner = owner; UseSystemColors = false; }
+        public override Color ToolStripDropDownBackground { get { return Px.Cream; } }
+        public override Color MenuBorder { get { return Theme.Border[owner.TI]; } }
+        public override Color MenuItemBorder { get { return Theme.Header[owner.TI]; } }
+        public override Color MenuItemSelected { get { return Theme.Header[owner.TI]; } }
+    }
+
+    sealed class CopyMenuRenderer : ToolStripProfessionalRenderer
+    {
+        public CopyMenuRenderer(PopupForm owner) : base(new CopyMenuColors(owner)) { RoundedEdges = false; }
+        protected override void OnRenderItemText(ToolStripItemTextRenderEventArgs e)
+        {
+            e.TextColor = SenseView.TextMain;
+            base.OnRenderItemText(e);
+        }
+    }
 
     // ---------- 发音行 ----------
     void BuildSoundRow(Panel row, string speakWord)
